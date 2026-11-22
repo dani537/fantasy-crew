@@ -22,7 +22,7 @@ Executes the Two-Speed Quantitative MILP + Microeconomic NPV + Stateful Memory c
 import os
 import json
 import datetime
-from typing import Dict, List, Any, Optional, Set
+from typing import Dict, List, Any, Optional, Set, Tuple
 import pandas as pd
 
 from src.config import (
@@ -999,20 +999,11 @@ class AutopilotRunner:
 
         league_bulletin = ctx.get("league_bulletin") or {}
 
-        # 7. Executive Briefing & Plain-Language Summary via TieredLLMRouter
-        briefing_text = ""
-        easy_summary_text = ""
+        # 7. Unified Daily Chronicle narrated by a random iconic football personality
+        daily_summary_text = ""
+        daily_narrator_meta: Dict[str, Any] = {}
         if generate_briefing:
-            briefing_text = self._generate_executive_briefing(
-                ctx=ctx,
-                plan=approved_plan,
-                blocked=validated["blocked"],
-                pending=pending_all,
-                posture=final_mods.to_dict(),
-                supervisor_res=supervisor_res,
-                rival_negotiations=rival_negotiations,
-            )
-            easy_summary_text = self._generate_plain_execution_summary(
+            daily_summary_text, daily_narrator_meta = self._generate_daily_chronicle(
                 ctx=ctx,
                 plan=approved_plan,
                 execution_results=execution_results,
@@ -1053,8 +1044,10 @@ class AutopilotRunner:
             "reconciled_decisions": reconciled_decisions,
             "blocked_actions": validated["blocked"],
             "executions": execution_results,
-            "briefing": briefing_text,
-            "easy_summary": easy_summary_text,
+            "daily_narrator": daily_narrator_meta,
+            "daily_summary": daily_summary_text,
+            "briefing": daily_summary_text,
+            "easy_summary": daily_summary_text,
         }
 
         os.makedirs("./data/autopilot", exist_ok=True)
@@ -1618,99 +1611,7 @@ class AutopilotRunner:
             parts.append(f"Crédito total comprometido en pujas abiertas: {rival_negotiations['total_locked_credit_eur']:,}€")
         return " | ".join(parts) if parts else "Ninguna negociación activa con rivales."
 
-    def _generate_executive_briefing(
-        self,
-        ctx: Dict[str, Any],
-        plan: Dict[str, Any],
-        blocked: List[Dict[str, Any]],
-        pending: List[Dict[str, Any]],
-        posture: Optional[Dict[str, Any]] = None,
-        supervisor_res: Optional[Dict[str, Any]] = None,
-        rival_negotiations: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        """Calls TieredLLMRouter to synthesize a personalized, memory-aware executive briefing."""
-        phase_ctx: RoundPhaseContext = ctx["phase_ctx"]
-        tier = "high_stakes" if (ctx["is_kickoff_day"] or self.trigger_phase != "MORNING_FULL") else "daily"
-
-        is_semi = (self.mode == "SEMI_AUTO")
-        sales_str = ", ".join(
-            f"{s['nombre']} ({s['sale_price']:,}€"
-            f"{' a ' + str(s['buyer_name']) if s.get('is_rival_buyer') and s.get('buyer_name') else ''}"
-            f" · {s['reason']}"
-            f"{' [Requiere OK]' if (is_semi and s.get('requires_human_approval')) else ''})"
-            for s in plan.get("all_sales", [])
-        ) or "Ninguna"
-        clauses_str = ", ".join(
-            f"{c['nombre']} ({c['amount']:,}€ a {c['seller']}, +{c['delta_xp_xi']} xP "
-            f"{'[En cola OK humano]' if is_semi else '[Ejecutada autónomamente]'})"
-            for c in plan.get("clause_snipes", [])
-        ) or "Ninguno"
-        shields_str = ", ".join(
-            f"{sh['nombre']} (+{sh['recommended_cash_spend']:,}€)"
-            for sh in plan.get("defensive_shields", [])
-        ) or "Ninguno"
-        bids_str = ", ".join(
-            f"{b['nombre']} ({b['amount']:,}€ a {b['seller']}, +{b['delta_xp_xi']} xP)"
-            for b in plan.get("market_bids", [])
-        ) or "Ninguna"
-        listings_str = ", ".join(
-            f"{p['nombre']} ({p['asking_price']:,}€)" for p in plan.get("preventive_listings", [])
-        ) or "Ninguno"
-        rival_str = self._format_rival_neg_prompt_lines(rival_negotiations)
-        bulletin_str = self._format_bulletin_prompt_lines(ctx.get("league_bulletin"))
-        lineup_str = f"Formación {plan['lineup']['formation']} (xP esperados: {plan['lineup']['expected_points']:.1f} pts)"
-        mem_brief = self.memory.build_context_brief_for_llm()
-        sec3_title = (
-            "3. Decisiones Reservadas para Tu Confirmación (Cláusulas / Ventas Importantes)"
-            if is_semi
-            else "3. Operaciones de Alto Impacto (Cláusulas, Blindajes y Ventas Estructurales — 100% Autónomas)"
-        )
-
-        sup_note = ""
-        if posture:
-            sup_note = (
-                f"- Postura Clasificatoria Dinámica: {posture.get('posture')} (#{posture.get('my_rank')}/{posture.get('total_managers')}, "
-                f"brecha {posture.get('gap_to_leader', 0):+.0f} pts | Supervisor {(supervisor_res or {}).get('trigger', 'CACHED')}): "
-                f"{posture.get('rationale', '')}\n"
-            )
-        prompt = f"""
-Actúa como Director Deportivo Cuantitativo para '{ctx['team_name']}' en la liga Biwenger '{ctx['league_name']}'.
-Genera un briefing ejecutivo conciso en texto limpio (máximo 4 bloques cortos con viñetas) para la sesión `{self.trigger_phase}` ({ctx['date']}):
-
-- Modo: {self.mode} (Dry Run: {self.dry_run}) | Fase Calendario J{ctx['target_jornada_num']}: {phase_ctx.phase_name}
-{sup_note}- Inicio J{ctx['target_jornada_num']}: {phase_ctx.next_kickoff_ts} ({phase_ctx.hours_to_kickoff:.1f}h) | Cláusulas abiertas ({self.rules.clause_disabled_hours}h): {phase_ctx.clauses_open} | Parón FIFA: {phase_ctx.is_international_break}
-- Caja Actual: {ctx['current_cash']:,} € -> Proyectada hoy tras todas las ventas del plan: {plan['post_sales_cash']:,} € | Puja máx operativa hoy: {int((rival_negotiations or {}).get('effective_available_max_bid', ctx.get('available_max_bid', 0))):,} € (Nota Biwenger: las pujas son a sobre cerrado respaldadas por nuestro Colateral Líquido Top-{self.rules.market_max_user_sales}: {plan.get('top_k_liquid_collateral', 0):,} €)
-- Pujas Autónomas Lanzadas: {bids_str}
-- Ventas Ejecutadas Hoy (NPV / Arbitraje / Solvencia): {sales_str}
-- Negociaciones Directas con Rivales (Ofertas recibidas / Contraofertas / Pujas abiertas y crédito liberado): {rival_str}
-- Cláusulas Quirúrgicas Evaluadas: {clauses_str} | Blindajes Defensivos: {shields_str}
-- Últimas Noticias de la Liga (Clausulazos, fichajes rivales y bajas LaLiga): {bulletin_str}
-- Escaparate Preventivo Top-{len(plan.get('preventive_listings', []))} (+5% VM, máx oficial {self.rules.market_max_user_sales}): {listings_str} (Nota: listar flips/parches en el escaparate cuesta 0€ y es intencional para recibir ofertas diarias ±5% de la Máquina como colateral y opción de venta gratis; NO implica venderlos salvo oferta pico o necesidad de solvencia)
-- Once Titular Óptimo MILP: {lineup_str}
-- Decisiones Esperando Confirmación Humana (`/aprobar`): {len(pending)}
-
-{mem_brief}
-
-Estructura:
-1. Diagnóstico Financiero, Noticias de la Liga y Escasez
-2. Operaciones Autónomas Ejecutadas (Pujas, Limpieza con Rivales, Escaparate y Once)
-{sec3_title}
-4. Continuidad Estratégica y Próximos Movimientos
-"""
-        try:
-            client = TieredLLMRouter.get_client(tier=tier)
-            resp = client.call(prompt=prompt, system_prompt="Eres un Director Deportivo analítico, prudente con activos escasos y letal en arbitraje.")
-            return str(resp).strip()
-        except Exception as e:
-            return (
-                f"(Briefing sintético local — LLM no disponible: {e})\n\n"
-                f"• Estado J{ctx['target_jornada_num']} ({phase_ctx.phase_name}): Caja {ctx['current_cash']:,} € | Cláusulas abiertas: {phase_ctx.clauses_open}.\n"
-                f"• Once MILP: {lineup_str}.\n"
-                f"• Pujas autónomas: {bids_str} | Escaparate Top-{len(plan.get('preventive_listings', []))}: {listings_str}.\n"
-                f"• Ventas: {sales_str} | Rivales: {rival_str} | Cláusulas: {clauses_str}."
-            )
-
-    def _generate_plain_execution_summary(
+    def _generate_daily_chronicle(
         self,
         ctx: Dict[str, Any],
         plan: Dict[str, Any],
@@ -1722,16 +1623,39 @@ Estructura:
         supervisor_res: Optional[Dict[str, Any]] = None,
         rival_negotiations: Optional[Dict[str, Any]] = None,
         projected_cash_with_pending: Optional[float] = None,
-    ) -> str:
-        """Generates a short, plain-language LLM summary of everything done in this run for the email footer."""
+        force_narrator_id: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """
+        Generates a single unified, humorous, strictly factual closing chronicle narrated by a
+        randomly selected iconic football personality (without consecutive repeats).
+        Uses `response_format={}` so OpenRouter/OpenAI/DeepSeek failover works cleanly for prose,
+        and guarantees a rich in-character fallback (never returning `"None"`).
+        """
+        from src.tools.notifications.football_narrators import (
+            build_chronicle_prompts,
+            build_offline_chronicle,
+            select_daily_narrator,
+        )
+
+        persona = select_daily_narrator(
+            memory_ledger=getattr(self, "memory", None),
+            date_str=str(ctx.get("date") or ""),
+            dry_run=bool(getattr(self, "dry_run", False)),
+            force_id=force_narrator_id,
+        )
+
+        def _eur(val: Any) -> str:
+            return f"{int(round(float(val or 0))):,}".replace(",", ".") + " €"
+
         lu = plan.get("lineup") or {}
         xi_names = ", ".join(s["nombre"] for s in (lu.get("slots") or [])) or "Sin cambios"
-        bids = ", ".join(f"{b['nombre']} ({int(b['amount']):,} €)" for b in (plan.get("market_bids") or [])) or "Ninguna"
+        bids = ", ".join(f"{b['nombre']} ({_eur(b['amount'])})" for b in (plan.get("market_bids") or [])) or "Ninguna"
         sales = ", ".join(
-            f"{s['nombre']} ({int(s['sale_price']):,} €"
+            f"{s['nombre']} ({_eur(s['sale_price'])}"
             f"{' a ' + str(s['buyer_name']) if s.get('is_rival_buyer') and s.get('buyer_name') else ''})"
             for s in (plan.get("all_sales") or [])
         ) or "Ninguna"
+
         clause_status_by_target: Dict[str, str] = {}
         for ex in execution_results:
             tp = str(ex.get("type") or "")
@@ -1746,59 +1670,99 @@ Estructura:
                     clause_status_by_target[tgt] = "SIMULADO"
                 else:
                     clause_status_by_target[tgt] = "EJECUTADO"
+
         clauses = ", ".join(
             f"{c['nombre']} ({int(c['amount']):,} € a {c.get('seller', '')} · "
             f"{clause_status_by_target.get(str(c['nombre']), 'EN COLA /aprobar' if self.mode == 'SEMI_AUTO' else 'PLANIFICADO')})"
             for c in (plan.get("clause_snipes") or [])
         ) or "Ninguno"
-        shields = ", ".join(f"{sh['nombre']} (+{int(sh['recommended_cash_spend']):,} €)" for sh in (plan.get("defensive_shields") or [])) or "Ninguno"
-        listings = ", ".join(f"{p['nombre']} ({int(p['asking_price']):,} €)" for p in (plan.get("preventive_listings") or [])) or "Ninguno"
+        shields = ", ".join(
+            f"{sh['nombre']} (+{int(sh['recommended_cash_spend']):,} €)"
+            for sh in (plan.get("defensive_shields") or [])
+        ) or "Ninguno"
+        listings = ", ".join(
+            f"{p['nombre']} ({int(p['asking_price']):,} €)"
+            for p in (plan.get("preventive_listings") or [])
+        ) or "Ninguno"
         rival_str = self._format_rival_neg_prompt_lines(rival_negotiations)
         bulletin_str = self._format_bulletin_prompt_lines(ctx.get("league_bulletin"))
+
         cash_pend_txt = ""
         if projected_cash_with_pending is not None and abs(float(projected_cash_with_pending) - float(projected_cash)) > 10_000:
             cash_pend_txt = f" (o {int(projected_cash_with_pending):,} € si apruebas las ventas importantes)"
+
         errors = [
             f"{ex.get('type')}: {ex.get('target', '')} -> {ex.get('res', {}).get('detail', '')}"
             for ex in execution_results
             if isinstance(ex.get("res"), dict) and ex["res"].get("status") == "ERROR"
         ]
+        pending_summary = ", ".join(
+            f"{p.get('action_type', '')}: {p.get('nombre', '')} ({int(p.get('amount_eur', 0) or 0):,} €)"
+            for p in (pending or [])[:4]
+        )
 
-        prompt = f"""
-Resume en español muy claro, cercano y fácil de leer (máximo 5-6 puntos cortos con viñetas, SIN jerga técnica como NPV, MILP, xP, EFR o roles internos) todo lo que acaba de hacer hoy el bot de Biwenger para '{ctx['team_name']}':
+        p_info = posture or {}
+        posture_line = (
+            f"Puesto #{p_info.get('my_rank', '?')}/{p_info.get('total_managers', '?')}, "
+            f"diferencia con el líder {p_info.get('gap_to_leader', 0):+.0f} pts — "
+            f"{(p_info.get('extra') or {}).get('llm_rationale') or p_info.get('rationale') or 'Equilibrado'}"
+        )
 
-- Fecha / Fase: {ctx['date']} ({self.trigger_phase}) | Modo: {self.mode} (Simulacro={self.dry_run})
-- Enfoque estratégico hoy: {(posture or {}).get('posture', 'AUTO')} (#{(posture or {}).get('my_rank', '?')}/{(posture or {}).get('total_managers', '?')}, brecha {(posture or {}).get('gap_to_leader', 0):+.0f} pts) — {(posture or {}).get('extra', {}).get('llm_rationale') or (posture or {}).get('rationale', 'Equilibrado')}
-- Dinero en caja ahora: {int(ctx['current_cash']):,} € | Saldo proyectado tras ventas: {int(projected_cash):,} €{cash_pend_txt} | Puja máx operativa actual: {int((rival_negotiations or {}).get('effective_available_max_bid', ctx.get('available_max_bid', 0))):,} € | Solvente: {'Sí' if is_solvent else 'No'}
-- Alineación guardada para J{ctx['target_jornada_num']}: {lu.get('formation', '4-4-2')} ({xi_names})
-- Pujas realizadas en el mercado: {bids}
-- Jugadores vendidos: {sales}
-- Ofertas y negociaciones con rivales (ofertas recibidas, contraofertas y pujas abiertas): {rival_str}
-- Clausulazos: {clauses}
-- Blindajes de cláusula propia: {shields}
-- Jugadores puestos en venta en el escaparate (solo para recibir ofertas de la Máquina, sin obligación de vender): {listings}
-- Últimas noticias destacadas de tu liga (clausulazos entre rivales, fichajes y parte médico): {bulletin_str}
-- Decisiones esperando tu aprobación manual: {len(pending)}
-- Errores durante la ejecución: {', '.join(errors) if errors else 'Ninguno'}
+        eff_max_bid = int((rival_negotiations or {}).get("effective_available_max_bid", ctx.get("available_max_bid", 0)) or 0)
+        facts: Dict[str, Any] = {
+            "team_name": ctx.get("team_name", "Mi Equipo"),
+            "league_name": ctx.get("league_name", "Liga Biwenger"),
+            "date": ctx.get("date", ""),
+            "mode": self.mode,
+            "dry_run": self.dry_run,
+            "target_jornada_num": ctx.get("target_jornada_num", "?"),
+            "posture_line": posture_line,
+            "current_cash_str": _eur(ctx.get("current_cash", 0)),
+            "projected_cash_str": _eur(projected_cash),
+            "cash_pending_note": cash_pend_txt,
+            "max_bid_str": _eur(eff_max_bid),
+            "is_solvent": bool(is_solvent),
+            "formation": lu.get("formation", "4-4-2"),
+            "xi_names": xi_names,
+            "bids": bids,
+            "sales": sales,
+            "rival_neg": rival_str,
+            "clauses": clauses,
+            "shields": shields,
+            "listings": listings,
+            "bulletin": bulletin_str,
+            "pending_count": len(pending or []),
+            "pending_summary": pending_summary,
+            "errors": ", ".join(errors) if errors else "Ninguno",
+        }
 
-Redacta directamente el resumen final para el usuario: incluye en 1-2 viñetas lo más sonado del boletín de la liga (clausulazos y movimientos de rivales), qué se ha hecho hoy con tu equipo (incluyendo contraofertas o limpieza de pujas bloqueadas), cómo queda tu saldo y si tienes que aprobar algo manualmente.
-"""
+        sys_prompt, user_prompt = build_chronicle_prompts(
+            persona=persona,
+            facts=facts,
+            trigger_phase=self.trigger_phase,
+        )
+
         try:
             client = TieredLLMRouter.get_client(tier="daily")
-            resp = client.call(
-                prompt=prompt,
-                system_prompt="Eres un asistente claro y directo que explica en lenguaje cotidiano lo que ha hecho hoy el gestor automático de Biwenger.",
-            )
-            return str(resp).strip()
-        except Exception:
-            return (
-                f"• Alineación J{ctx['target_jornada_num']}: {lu.get('formation', '4-4-2')} ({xi_names}).\n"
-                f"• Caja: {int(ctx['current_cash']):,} € (proyectado {int(projected_cash):,} €{cash_pend_txt}).\n"
-                f"• Pujas: {bids} | Ventas: {sales} | Cláusulas: {clauses} | Escaparate: {listings}.\n"
-                f"• Negociaciones con rivales: {rival_str}\n"
-                f"• Noticias de la liga: {bulletin_str}\n"
-                f"• Pendientes de tu aprobación: {len(pending)}."
-            )
+            if client is not None:
+                resp = client.call(
+                    prompt=user_prompt,
+                    system_prompt=sys_prompt,
+                    temperature=0.88,
+                    response_format={},
+                )
+                clean = str(resp).strip() if resp is not None else ""
+                if clean and clean.lower() not in ("none", "null", "n/a"):
+                    return clean, persona.to_dict()
+        except Exception as e:
+            print(f"⚠️ Aviso generando crónica diaria con {persona.name}: {e}")
+
+        fallback_txt = build_offline_chronicle(
+            persona=persona,
+            facts=facts,
+            trigger_phase=self.trigger_phase,
+        )
+        return fallback_txt, persona.to_dict()
 
 
 def main():

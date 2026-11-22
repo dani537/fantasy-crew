@@ -34,6 +34,8 @@ from src.utils.instructions import get_instructions_for_recipient
 
 
 DIRECTIVES_JSON_PATH = "./data/autopilot/user_directives.json"
+NARRATOR_HISTORY_ENTRY_ID = "DAILY_NARRATOR_HISTORY"
+INTERNAL_MEMORY_ENTRY_IDS = ("STRATEGIC_SUPERVISOR_STATE", NARRATOR_HISTORY_ENTRY_ID)
 
 # Generic architectural & behavioral changelog (zero personal IDs; explains why agent decisions shifted across the season)
 AGENT_BEHAVIOR_CHANGELOG: List[Dict[str, str]] = [
@@ -117,6 +119,15 @@ AGENT_BEHAVIOR_CHANGELOG: List[Dict[str, str]] = [
         "hito": "Multiposición universal vía CDN, diferencial de gol con signo y escala de cuotas",
         "comportamiento_y_motivo": "Hidratación viva de altPositions desde el CDN en FastDeltaRefresh (evita pérdida de multiposición en tactical_pulse/FINAL_LINEUP_GUARD), diferencial de gol con signo (-1 pt/gol al adelantar MC->DL), desempate MILP por xP, normalización 0..1 de prob_local_1 + máscara causal de xg_local_eci, y bloqueo daysForSale=1 en escaparate.",
         "impacto_esperado": "Los mayores goleadores multiposición ocupan siempre las líneas más retrasadas (DF/MC) y los pulsos pre-partido preservan la multiposición.",
+    },
+    {
+        "version_id": "2026-11-23_v3_10_antichurn_multipos",
+        "fecha": "2026-11-23",
+        "commit_hash": "v3.10",
+        "arquitectura_y_modo": "HYBRID_RANK_PREDATOR | FULL_AUTO",
+        "hito": "Escudo anti-churn de titulares, multiposición en escasez, filtro rival y promoción de HYBRID_RANK_PREDATOR",
+        "comportamiento_y_motivo": "Filtra listados rivales inflados (>1.22x VM) en starter_churn_guard, corrige la escasez multiposición (evaluando por línea principal + prima de polivalencia y espera continua de subasta), eleva el umbral NPV de titulares sanos (5.5% / 220k€), congela ventas rutinarias NPV de titulares durante IN_ROUND_ACTIVE o con caja ociosa >=2.5M€ a pérdidas, topa sobrepujas a rivales planos al 12%, y promueve HYBRID_RANK_PREDATOR como arquetipo por defecto (+26.4 pts media 6 seeds, -43% robos de cláusula).",
+        "impacto_esperado": "Elimina ventas precipitadas de titulares en plena jornada (caso Ángel Pérez), prioriza puntos de XI y blindaje de estrellas frente al hiper-trading especulativo.",
     },
 ]
 
@@ -594,25 +605,113 @@ class StrategyMemoryLedger:
         finally:
             self._close_if_disk(conn)
 
-        if self.sync_sheets and GoogleSheetsConfig.ENABLED:
-            try:
-                df_mem = self.get_recent_strategic_notes(limit=40)
-                if not df_mem.empty:
-                    BiwengerWarehouse().sync_dataframe_to_sheet("Memoria_Estrategica", df_mem)
-            except Exception as e:
-                print(f"⚠️ Aviso sincronizando Memoria_Estrategica a Google Sheets: {e}")
+        self._sync_strategic_memory_to_sheets()
 
-    def get_recent_strategic_notes(self, limit: int = 10) -> pd.DataFrame:
+    def _sync_strategic_memory_to_sheets(self) -> None:
+        if not (self.sync_sheets and GoogleSheetsConfig.ENABLED):
+            return
+        try:
+            df_mem = self.get_recent_strategic_notes(limit=40, include_internal=True)
+            if not df_mem.empty:
+                BiwengerWarehouse().sync_dataframe_to_sheet("Memoria_Estrategica", df_mem)
+        except Exception as e:
+            print(f"⚠️ Aviso sincronizando Memoria_Estrategica a Google Sheets: {e}")
+
+    def get_recent_strategic_notes(self, limit: int = 10, include_internal: bool = False) -> pd.DataFrame:
         conn = self._connect()
         try:
+            if include_internal:
+                placeholders = ",".join("?" for _ in INTERNAL_MEMORY_ENTRY_IDS)
+                df_reg = pd.read_sql_query(
+                    f"SELECT * FROM Memoria_Estrategica WHERE entry_id NOT IN ({placeholders}) ORDER BY ts DESC LIMIT {int(limit)}",
+                    conn,
+                    params=tuple(INTERNAL_MEMORY_ENTRY_IDS),
+                )
+                df_int = pd.read_sql_query(
+                    f"SELECT * FROM Memoria_Estrategica WHERE entry_id IN ({placeholders})",
+                    conn,
+                    params=tuple(INTERNAL_MEMORY_ENTRY_IDS),
+                )
+                if df_int.empty:
+                    return df_reg
+                if df_reg.empty:
+                    return df_int
+                return pd.concat([df_reg, df_int], ignore_index=True)
+            placeholders = ",".join("?" for _ in INTERNAL_MEMORY_ENTRY_IDS)
             return pd.read_sql_query(
-                f"SELECT * FROM Memoria_Estrategica ORDER BY ts DESC LIMIT {int(limit)}",
+                f"SELECT * FROM Memoria_Estrategica WHERE entry_id NOT IN ({placeholders}) ORDER BY ts DESC LIMIT {int(limit)}",
                 conn,
+                params=tuple(INTERNAL_MEMORY_ENTRY_IDS),
             )
         except Exception:
             return pd.DataFrame()
         finally:
             self._close_if_disk(conn)
+
+    def get_recent_narrator_ids(self, limit: int = 25) -> List[str]:
+        """Returns most-recent-first list of football narrator IDs used in prior daily emails."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT notas_estrategicas FROM Memoria_Estrategica WHERE entry_id=?",
+                (NARRATOR_HISTORY_ENTRY_ID,),
+            ).fetchone()
+            if not row or not row[0]:
+                return []
+            parsed = json.loads(str(row[0]))
+            if isinstance(parsed, dict) and isinstance(parsed.get("history"), list):
+                ids = [str(x).strip().lower() for x in parsed["history"] if str(x or "").strip()]
+                return ids[: int(limit)]
+        except Exception:
+            return []
+        finally:
+            self._close_if_disk(conn)
+        return []
+
+    def record_narrator_used(
+        self,
+        narrator_id: str,
+        date_str: str = "",
+        max_history: int = 30,
+    ) -> None:
+        """Persists the selected narrator ID to `Memoria_Estrategica` (SQLite + Google Sheets)."""
+        clean_id = str(narrator_id or "").strip().lower()
+        if not clean_id:
+            return
+        prev = self.get_recent_narrator_ids(limit=max_history)
+        updated = [clean_id] + [x for x in prev if x != clean_id]
+        updated = updated[: int(max_history)]
+        payload = {
+            "last_narrator_id": clean_id,
+            "last_date": str(date_str or _now_local().strftime("%Y-%m-%d")),
+            "history": updated,
+        }
+        now_s = _now_local().strftime("%Y-%m-%d %H:%M:%S")
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO Memoria_Estrategica
+                (entry_id, ts, jornada_objetivo, fase, regimen_mercado, plan_deuda_colateral,
+                 objetivos_prioritarios, notas_estrategicas, origen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    NARRATOR_HISTORY_ENTRY_ID,
+                    now_s,
+                    0,
+                    "DAILY_NARRATOR",
+                    clean_id,
+                    payload["last_date"],
+                    ",".join(updated[:8]),
+                    json.dumps(payload, ensure_ascii=False),
+                    "EMAIL_NARRATOR",
+                ),
+            )
+            conn.commit()
+        finally:
+            self._close_if_disk(conn)
+        self._sync_strategic_memory_to_sheets()
 
     # ------------------------------------------------------------------ #
     # 4. Human-Gated Queue (`Decisiones_Pendientes` for SEMI_AUTO)

@@ -21,7 +21,12 @@ from typing import Dict, List, Any, Optional, Set
 import requests
 
 from src.config import Credentials, GeneralSettings, StrategySettings, resolve_active_user_identity
-from src.tools.notifications.email_visuals import build_animated_hero_gif, build_animated_pitch_gif
+from src.tools.notifications.email_visuals import (
+    build_animated_hero_gif,
+    build_animated_pitch_gif,
+    load_narrator_avatar_png,
+)
+from src.tools.notifications.football_narrators import is_flash_phase
 
 
 NOTIFICATION_LOG_PATH = "./data/autopilot/notifications_log.jsonl"
@@ -80,9 +85,15 @@ class NotificationHub:
             for cid, raw_bytes in inline_images.items():
                 if not raw_bytes:
                     continue
-                img_part = MIMEImage(raw_bytes, _subtype="gif")
+                if raw_bytes.startswith(b"\x89PNG"):
+                    subtype, ext = "png", "png"
+                elif raw_bytes.startswith(b"\xff\xd8"):
+                    subtype, ext = "jpeg", "jpg"
+                else:
+                    subtype, ext = "gif", "gif"
+                img_part = MIMEImage(raw_bytes, _subtype=subtype)
                 img_part.add_header("Content-ID", f"<{cid}>")
-                img_part.add_header("Content-Disposition", "inline", filename=f"{cid}.gif")
+                img_part.add_header("Content-Disposition", "inline", filename=f"{cid}.{ext}")
                 img_part.add_header("X-Attachment-Id", cid)
                 msg.attach(img_part)
         else:
@@ -195,6 +206,15 @@ class NotificationHub:
             pitch_gif = build_animated_pitch_gif(lineup=lineup, jornada_num=j_num)
             if pitch_gif:
                 inline_images["tactical_pitch"] = pitch_gif
+            narr_meta = cycle_summary.get("daily_narrator") or {}
+            if isinstance(narr_meta, dict) and narr_meta.get("id"):
+                avatar_png = load_narrator_avatar_png(
+                    persona_id=str(narr_meta["id"]),
+                    name=str(narr_meta.get("name") or ""),
+                    accent_hex=str(narr_meta.get("accent_color") or "#f5b942"),
+                )
+                if avatar_png:
+                    inline_images["narrator_avatar"] = avatar_png
         except Exception:
             inline_images = {}
 
@@ -276,10 +296,20 @@ class NotificationHub:
                     f"  - [{p['decision_id']}] {p['action_type']}: {p['nombre']} por {int(p['amount_eur']):,} € -> "
                     f"Cambia status a 'APROBAR' en Google Sheets (Decisiones_Pendientes), usa GitHub Actions (Run workflow), o '/aprobar {p['decision_id']}' en Telegram"
                 )
-        if summary.get("briefing"):
-            lines.append("\n--- BRIEFING DIRECTOR DEPORTIVO ---\n" + NotificationHub._normalize_llm_text_to_markdown(str(summary["briefing"])))
-        if summary.get("easy_summary"):
-            lines.append("\n--- RESUMEN FÁCIL DE LO QUE SE HA HECHO HOY ---\n" + NotificationHub._normalize_llm_text_to_markdown(str(summary["easy_summary"])))
+        chronicle_raw = NotificationHub._resolve_chronicle_text(summary)
+        if chronicle_raw:
+            narr = summary.get("daily_narrator") or {}
+            narr_name = str(narr.get("name") or "").strip() if isinstance(narr, dict) else ""
+            narr_lang = str(narr.get("language") or "es").strip().lower() if isinstance(narr, dict) else "es"
+            if narr_name:
+                sec_hdr = (
+                    f"--- LA CRÒNICA D'AVUI ({narr_name}) ---"
+                    if narr_lang == "ca"
+                    else f"--- LA CRÓNICA DE HOY ({narr_name}) ---"
+                )
+            else:
+                sec_hdr = "--- RESUMEN DEL DÍA ---"
+            lines.append(f"\n{sec_hdr}\n" + NotificationHub._normalize_llm_text_to_markdown(chronicle_raw))
         return "\n".join(lines)
 
     @staticmethod
@@ -405,6 +435,25 @@ class NotificationHub:
 
         out.append("\n💬 <i>Escríbeme cualquier duda o usa /estado, /once, /tesis, /pendientes, /intocable &lt;jugador&gt;.</i>")
         return "\n".join(out)
+
+    @staticmethod
+    def _sanitize_summary_text(raw: Any) -> str:
+        """Filters out None, literal 'None'/'null', and whitespace-only strings."""
+        if raw is None:
+            return ""
+        txt = str(raw).strip()
+        if not txt or txt.lower() in ("none", "null", "n/a", "nan"):
+            return ""
+        return txt
+
+    @staticmethod
+    def _resolve_chronicle_text(summary: Dict[str, Any]) -> str:
+        """Resolves the single unified closing summary text with full backward compatibility."""
+        for key in ("daily_summary", "easy_summary", "briefing"):
+            val = NotificationHub._sanitize_summary_text(summary.get(key))
+            if val:
+                return val
+        return ""
 
     @staticmethod
     def _normalize_llm_text_to_markdown(raw_text: str) -> str:
@@ -1125,49 +1174,107 @@ class NotificationHub:
             league_name=league_name,
         )
 
-        # Executive Briefing Card (Formatted Markdown)
-        brief_raw = str(summary.get("briefing") or "").strip()
-        brief_fmt = (
-            NotificationHub._format_markdown_blocks_html(
-                brief_raw,
-                text_color="#334155",
-                heading_color="#065f46",
-                bullet_color="#10b981",
-            )
-            or "<p style='color:#64748b;font-size:13px;margin:0;'>Sin briefing textual en esta ejecución.</p>"
-        )
-        briefing_card_html = f"""
-        <div class="fc-card" style="background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:16px 18px;margin-top:14px;box-shadow:0 2px 10px rgba(15,23,42,0.04);">
-          <div style="font-size:15px;font-weight:800;color:#065f46;border-bottom:1px solid #f1f5f9;padding-bottom:8px;margin-bottom:10px;">
-            🧠 Informe del Director Deportivo
-          </div>
-          {brief_fmt}
-        </div>
-        """
+        # Single Unified Closing Chronicle Card (Narrated by Today's Iconic Football Personality)
+        chronicle_raw = NotificationHub._resolve_chronicle_text(summary)
+        chronicle_card_html = ""
+        if chronicle_raw:
+            narr = summary.get("daily_narrator") if isinstance(summary.get("daily_narrator"), dict) else {}
+            narr_name = str(narr.get("name") or "").strip()
+            narr_lang = str(narr.get("language") or "es").strip().lower()
+            narr_epithet = str(narr.get("epithet") or ("CRÒNICA DEL DIA" if narr_lang == "ca" else "RESUMEN DEL DÍA")).strip()
+            narr_emoji = str(narr.get("emoji") or "🎙️").strip()
+            narr_accent = str(narr.get("accent_color") or "#f5b942").strip()
+            narr_badge_bg = str(narr.get("badge_bg") or "#132f3a").strip()
+            narr_tagline = str(narr.get("tagline") or "").strip()
+            flash_run = is_flash_phase(trigger_label)
 
-        # Featured Plain-Language Closing Card at the end
-        easy_raw = str(summary.get("easy_summary") or "").strip()
-        easy_summary_html = ""
-        if easy_raw:
-            easy_fmt = NotificationHub._format_markdown_blocks_html(
-                easy_raw,
+            if narr_name:
+                if narr_lang == "ca":
+                    card_kicker = "⚡ FLASH ZONA MIXTA" if flash_run else "🎙️ LA CRÒNICA D'AVUI"
+                    card_title = narr_name
+                    signoff_txt = f"— Signat: {narr_name} · Cronista convidat d'avui"
+                else:
+                    card_kicker = "⚡ FLASH ZONA MIXTA" if flash_run else "🎙️ LA CRÓNICA DE HOY"
+                    card_title = narr_name
+                    signoff_txt = f"— Firmado: {narr_name} · Cronista invitado de hoy"
+            else:
+                card_kicker = "💬 RESUMEN DEL DÍA"
+                card_title = "¿Qué se ha hecho hoy?"
+                signoff_txt = ""
+
+            chronicle_fmt = NotificationHub._format_markdown_blocks_html(
+                chronicle_raw,
                 text_color="#e2e8f0",
-                heading_color="#fcd34d",
-                bullet_color="#34d399",
+                heading_color="#fde68a",
+                bullet_color=narr_accent,
                 code_bg="#1e293b",
                 code_fg="#f8fafc",
             )
-            easy_summary_html = f"""
-            <div style="background:linear-gradient(135deg,#0b172a 0%,#0f2933 100%);border:1px solid #1e3a5f;border-top:3px solid #f5b942;border-radius:14px;padding:18px 20px;margin-top:16px;color:#f8fafc;box-shadow:0 10px 26px rgba(8,15,29,0.18);">
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:10px;">
+            # Highlight bold spans cleanly in crisp white inside the dark chronicle card
+            chronicle_fmt = chronicle_fmt.replace(
+                "<strong style='font-weight:700;'>",
+                "<strong style='font-weight:700;color:#ffffff;'>",
+            )
+
+            avatar_td_html = ""
+            if "narrator_avatar" in cids:
+                avatar_td_html = (
+                    f"<td class='narr-av-col' width='84' valign='middle' style='width:84px;padding-right:14px;'>"
+                    f"<img src='cid:narrator_avatar' width='74' height='74' alt='{esc(card_title)}' "
+                    f"style='width:74px;height:74px;border-radius:50%;display:block;border:0;'/>"
+                    f"</td>"
+                )
+            elif narr_name:
+                avatar_td_html = (
+                    f"<td class='narr-av-col' width='64' valign='middle' style='width:64px;padding-right:12px;'>"
+                    f"<div style='width:54px;height:54px;border-radius:50%;background:{esc(narr_badge_bg)};"
+                    f"border:2px solid {esc(narr_accent)};text-align:center;line-height:50px;font-size:24px;'>"
+                    f"{esc(narr_emoji)}</div></td>"
+                )
+
+            tagline_html = (
+                f"<div style='font-size:12px;font-style:italic;color:#cbd5e1;margin-top:4px;line-height:1.4;'>"
+                f"«{esc(narr_tagline)}»</div>"
+                if narr_tagline
+                else ""
+            )
+            signoff_html = (
+                f"<div style='margin-top:14px;padding-top:10px;border-top:1px solid #1e3a5f;"
+                f"text-align:right;font-size:11.5px;font-style:italic;color:#94a3b8;'>"
+                f"{esc(signoff_txt)}</div>"
+                if signoff_txt
+                else ""
+            )
+
+            chronicle_card_html = f"""
+            <div class="fc-card" style="background:linear-gradient(145deg,#0b172a 0%,#0f2537 58%,#0d1f33 100%);border:1px solid #1e3a5f;border-top:4px solid {esc(narr_accent)};border-radius:16px;padding:20px 22px;margin-top:16px;color:#f8fafc;box-shadow:0 12px 28px rgba(8,15,29,0.22);">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid #1e3a5f;">
                 <tr>
-                  <td style="font-size:16px;font-weight:800;color:#ffffff;">💬 En resumen: ¿qué se ha hecho hoy?</td>
-                  <td align="right">
-                    <span style="background:#132f3a;color:#34d399;border:1px solid #10b981;padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:700;">LECTURA FÁCIL</span>
+                  {avatar_td_html}
+                  <td valign="middle">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                      <tr class="narr-meta-row">
+                        <td style="font-size:10.5px;font-weight:800;letter-spacing:0.08em;color:{esc(narr_accent)};text-transform:uppercase;padding-bottom:3px;white-space:nowrap;">
+                          {esc(card_kicker)}
+                        </td>
+                        <td class="narr-badge-cell" align="right" valign="top" style="padding-left:8px;">
+                          <span style="display:inline-block;background:{esc(narr_badge_bg)};color:{esc(narr_accent)};border:1px solid {esc(narr_accent)};padding:3px 9px;border-radius:999px;font-size:10px;font-weight:800;letter-spacing:0.04em;white-space:nowrap;">
+                            {esc(narr_emoji)} {esc(narr_epithet)}
+                          </span>
+                        </td>
+                      </tr>
+                    </table>
+                    <div style="font-size:19px;font-weight:800;color:#ffffff;line-height:1.2;margin-top:3px;">
+                      {esc(card_title)}
+                    </div>
+                    {tagline_html}
                   </td>
                 </tr>
               </table>
-              {easy_fmt}
+              <div style="font-size:13.8px;line-height:1.66;color:#e2e8f0;">
+                {chronicle_fmt}
+              </div>
+              {signoff_html}
             </div>
             """
 
@@ -1184,6 +1291,10 @@ class NotificationHub:
     .fc-card {{ animation: fcFadeUp 0.45s ease-out; }}
     @media only screen and (max-width: 620px) {{
       .kpi-col {{ display: block !important; width: 100% !important; margin-bottom: 10px !important; }}
+      .narr-av-col {{ width: 64px !important; padding-right: 10px !important; }}
+      .narr-av-col img {{ width: 58px !important; height: 58px !important; }}
+      .narr-meta-row td {{ display: block !important; text-align: left !important; padding-left: 0 !important; }}
+      .narr-badge-cell {{ padding-top: 4px !important; padding-bottom: 2px !important; }}
     }}
   </style>
 </head>
@@ -1202,8 +1313,7 @@ class NotificationHub:
               {operations_card_html}
               {rival_card_html}
               {bulletin_card_html}
-              {briefing_card_html}
-              {easy_summary_html}
+              {chronicle_card_html}
               <div style="text-align:center;font-size:11.5px;color:#64748b;margin-top:18px;padding:0 12px;">
                 Fantasy Champion Autopilot · Estrategia <b>{esc(archetype_id)}</b> · Motor Causal + Gemini 4 Hydrogen<br/>
                 ¿Necesitas intervenir? Responde por Telegram con <code>/estado</code>, <code>/once</code> o <code>/tesis</code>.

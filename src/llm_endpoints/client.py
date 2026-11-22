@@ -16,6 +16,7 @@ MODEL_PRICING_PER_1M: Dict[str, tuple] = {
     # Google AI Studio Free Tier / Google AI Pro ($10/mo Cloud Credit included -> $0 out of pocket)
     "gemini-4-hydrogen": (0.0, 0.0),
     "gemini-3.8-flash": (0.0, 0.0),
+    "gemini-3.5-flash": (0.0, 0.0),
     "gemini-3.5-flash-lite": (0.0, 0.0),
     "gemini-2.5-flash": (0.0, 0.0),
     "gemini-2.5-flash-lite": (0.0, 0.0),
@@ -121,12 +122,14 @@ class LLMClient:
                 if not choices:
                     return {"success": False, "error": "Empty choices in API response", "status_code": 200}
                 msg = choices[0].get("message", {})
-                content = (
-                    msg.get("content")
-                    or msg.get("reasoning_content")
-                    or msg.get("reasoning")
-                    or ""
-                )
+                raw_content = msg.get("content")
+                content = str(raw_content).strip() if raw_content is not None else ""
+                if not content:
+                    return {
+                        "success": False,
+                        "status_code": 200,
+                        "error": "Empty assistant content in API response (reasoning-only or truncated)",
+                    }
                 usage = resp_json.get("usage", {}) or {}
                 p_tok = int(usage.get("prompt_tokens", 0) or 0)
                 c_tok = int(usage.get("completion_tokens", 0) or 0)
@@ -233,14 +236,16 @@ class LLMClient:
         system_prompt: Optional[str] = None,
         model: Optional[str] = None,
         temperature: float = 0.7,
+        response_format: Optional[dict] = None,
     ) -> Optional[str]:
-        """Alias for generate_content."""
+        """Alias for generate_content. Pass `response_format={}` to disable forced JSON mode."""
         effective_sys = system_prompt if system_prompt is not None else system_role
         return self.generate_content(
             prompt=prompt,
             system_prompt=effective_sys,
             model=model,
             temperature=temperature,
+            response_format=response_format,
         )
 
     def get_token_usage(self) -> dict:

@@ -53,6 +53,7 @@ class TieredLLMRouter:
             else:
                 _add("gemini", GeneralSettings.LLM_MODEL_DAILY if GeneralSettings.LLM_PROVIDER == "gemini" else "gemini-4-hydrogen", gem_key)
                 _add("gemini", "gemini-3.8-flash", gem_key)
+                _add("gemini", "gemini-3.5-flash", gem_key)
                 _add("gemini", "gemini-3.5-flash-lite", gem_key)
                 _add("gemini", "gemini-2.5-flash", gem_key)
 

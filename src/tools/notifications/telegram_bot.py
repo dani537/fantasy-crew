@@ -796,10 +796,14 @@ Responde en español, directo, cercano y cuantitativo (máximo 180 palabras). Si
 """
         try:
             client = TieredLLMRouter.get_client(tier="daily")
-            ans = str(client.call(
+            raw_ans = client.call(
                 prompt=prompt,
                 system_prompt="Eres el Director Deportivo Cuantitativo (Fantasy Champion v3) del usuario en Biwenger.",
-            )).strip()
+                response_format={},
+            )
+            ans = str(raw_ans).strip() if raw_ans is not None else ""
+            if not ans or ans.lower() in ("none", "null"):
+                raise RuntimeError("LLM returned empty response")
             return html.escape(ans)
         except Exception as e:
             return (

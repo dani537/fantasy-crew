@@ -2552,9 +2552,34 @@ with tab_agent:
             th_cols = [c for c in ["nombre", "rol", "precio_actual", "coste_reposicion", "escasez_tier", "npv_hold", "npv_sell", "recomendacion_npv"] if c in df_th.columns]
             st.dataframe(df_th[th_cols], use_container_width=True, hide_index=True)
 
-        if latest_plan_data.get("briefing"):
-            st.markdown("#### 📋 Briefing Ejecutivo del Director Deportivo (LLM)")
-            st.markdown(latest_plan_data["briefing"])
+        chronicle_txt = (
+            latest_plan_data.get("daily_summary")
+            or latest_plan_data.get("easy_summary")
+            or latest_plan_data.get("briefing")
+        )
+        if chronicle_txt and str(chronicle_txt).strip().lower() not in ("", "none", "null"):
+            narr_meta = latest_plan_data.get("daily_narrator") or {}
+            if isinstance(narr_meta, dict) and narr_meta.get("name"):
+                narr_lang = str(narr_meta.get("language") or "es").lower()
+                narr_hdr = (
+                    f"{narr_meta.get('emoji', '🎙️')} La crònica d'avui · {narr_meta['name']}"
+                    if narr_lang == "ca"
+                    else f"{narr_meta.get('emoji', '🎙️')} La crónica de hoy · {narr_meta['name']}"
+                )
+                avatar_path = os.path.join("assets", "narrators", f"{narr_meta.get('id', '')}.png")
+                if os.path.exists(avatar_path):
+                    c_av, c_hd = st.columns([1, 7])
+                    with c_av:
+                        st.image(avatar_path, width=76)
+                    with c_hd:
+                        st.markdown(f"#### {narr_hdr}")
+                        if narr_meta.get("tagline"):
+                            st.caption(f"«{narr_meta['tagline']}»")
+                else:
+                    st.markdown(f"#### {narr_hdr}")
+            else:
+                st.markdown("#### 🎙️ Crónica del Día")
+            st.markdown(chronicle_txt)
 
     st.markdown("---")
     st.markdown("#### 💬 Consultar al Director Deportivo (Chat Interactivo)")

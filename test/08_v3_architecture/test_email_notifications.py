@@ -83,25 +83,27 @@ def _sample_cycle_summary() -> dict:
                 ],
             },
         },
-        "briefing": json.dumps(
-            {
-                "sesion": "MORNING_FULL (2026-11-13) | DRY_RUN: true",
-                "1_diagnostico_financiero_fase_y_escasez": [
-                    "Liquidez: Caja positiva y solvencia garantizada.",
-                    "Postura: ASYMMETRIC_CHASER activa.",
-                ],
-            },
-            ensure_ascii=False,
-        ),
-        "easy_summary": json.dumps(
+        "daily_narrator": {
+            "id": "guardiola",
+            "name": "Pep Guardiola",
+            "language": "ca",
+            "epithet": "JOC DE POSICIÓ",
+            "emoji": "🧠",
+            "accent_color": "#38bdf8",
+            "badge_bg": "#0c2d48",
+            "tagline": "Escolta'm una cosa: això que estem fent té un mèrit brutal.",
+        },
+        "daily_summary": json.dumps(
             {
                 "resumen": [
-                    "• Hoy hemos mantenido el dinero en positivo y preparado una puja.",
-                    "• El once titular queda guardado en 4-4-2 con 41.2 puntos esperados.",
+                    "• Avui hem mantingut la caixa en positiu i hem preparat una puja quirúrgica.",
+                    "• L'onze titular queda guardat en 4-4-2 amb 41.2 punts esperats.",
                 ]
             },
             ensure_ascii=False,
         ),
+        "briefing": "",
+        "easy_summary": "",
     }
 
 
@@ -142,16 +144,176 @@ class TestEmailNotificationsAndVisuals(unittest.TestCase):
             league_name=summary["league_name"],
             trigger_label="MORNING_FULL",
             phase_name="OPEN_TRADING",
-            inline_cids={"hero_banner", "tactical_pitch"},
+            inline_cids={"hero_banner", "tactical_pitch", "narrator_avatar"},
         )
         self.assertIn("cid:hero_banner", html_out)
         self.assertIn("cid:tactical_pitch", html_out)
+        self.assertIn("cid:narrator_avatar", html_out)
         self.assertIn("Directriz Estratégica Vigente", html_out)
-        self.assertIn("1. Diagnóstico Financiero, Fase y Escasez", html_out)
+        self.assertIn("Pep Guardiola", html_out)
+        self.assertIn("LA CRÒNICA D&#x27;AVUI", html_out)
+        self.assertIn("JOC DE POSICIÓ", html_out)
+        self.assertIn("Signat: Pep Guardiola", html_out)
         self.assertIn("Jugador Venta", html_out)
+        # Ensure duplicate old card is gone!
+        self.assertNotIn("Informe del Director Deportivo", html_out)
+        self.assertNotIn("LECTURA FÁCIL", html_out)
         self.assertNotIn("&quot;resumen&quot;", html_out)
-        self.assertNotIn("diagnostico_financiero_fase_y_escasez", html_out)
         self.assertNotIn("<p style='margin:0 0 8px 0;color:#e2e8f0;font-size:13.5px;line-height:1.62;'>{</p>", html_out)
+
+    def test_none_strings_never_render_in_email_html(self):
+        summary = _sample_cycle_summary()
+        summary["daily_summary"] = "None"
+        summary["easy_summary"] = "None"
+        summary["briefing"] = "None"
+        html_out = NotificationHub._build_email_html(
+            summary=summary,
+            pending=[],
+            team_name=summary["team_name"],
+            league_name=summary["league_name"],
+            trigger_label="MORNING_FULL",
+            phase_name="OPEN_TRADING",
+            inline_cids=set(),
+        )
+        self.assertNotIn(">None<", html_out)
+        self.assertNotIn("Informe del Director Deportivo", html_out)
+
+    def test_football_narrators_roster_catalan_rules_and_non_repeating_rotation(self):
+        from src.tools.notifications.football_narrators import (
+            FOOTBALL_NARRATORS,
+            build_chronicle_prompts,
+            build_offline_chronicle,
+            get_narrator_by_id,
+            select_daily_narrator,
+        )
+        from src.tools.strategy_engine.strategy_memory import StrategyMemoryLedger
+
+        self.assertEqual(len(FOOTBALL_NARRATORS), 25)
+        catalan_ids = {p.id for p in FOOTBALL_NARRATORS if p.language == "ca"}
+        for must_ca in ("guardiola", "xavi", "laporta", "puyal", "torquemada", "gerard_romero", "la_sotana", "joan_maria_pou", "pique"):
+            self.assertIn(must_ca, catalan_ids)
+        for must_es in ("cruyff", "simeone", "jesus_gil", "kiko_narvaez", "valdano", "mourinho"):
+            p = get_narrator_by_id(must_es)
+            self.assertIsNotNone(p)
+            self.assertEqual(p.language, "es")
+
+        # Verify Catalan prompt enforces Catalan & flash mode differs from full mode
+        puyal = get_narrator_by_id("puyal")
+        sys_p, usr_p = build_chronicle_prompts(puyal, {"team_name": "Demo FC", "date": "2026-11-22"}, "MORNING_FULL")
+        self.assertIn("CATALÀ", sys_p)
+        _, usr_flash = build_chronicle_prompts(puyal, {"team_name": "Demo FC", "date": "2026-11-22"}, "FINAL_LINEUP_GUARD")
+        self.assertIn("ZONA MIXTA", usr_flash)
+
+        # Verify offline fallback is never empty or "None" and speaks Catalan for Catalan narrators
+        offline_ca = build_offline_chronicle(puyal, {"target_jornada_num": 14, "formation": "4-4-2", "xi_names": "Pedri"})
+        self.assertIn("Onze titular", offline_ca)
+        self.assertNotIn("None", offline_ca)
+
+        # Verify 20-day shuffle-bag rotation never repeats back-to-back and visits 20 unique legends
+        mem = StrategyMemoryLedger(in_memory_only=True)
+        seen = []
+        for day in range(1, 21):
+            chosen = select_daily_narrator(memory_ledger=mem, date_str=f"2026-11-{day:02d}", dry_run=False)
+            if seen:
+                self.assertNotEqual(chosen.id, seen[-1])
+            seen.append(chosen.id)
+        self.assertEqual(len(set(seen)), 20)
+
+        # Internal narrator metadata must not pollute regular strategic notes
+        self.assertTrue(mem.get_recent_strategic_notes(limit=10).empty)
+
+    def test_llm_client_plain_text_call_skips_json_mode_and_empty_reasoning_content(self):
+        from src.llm_endpoints.client import LLMClient
+
+        client = LLMClient(api_key="k", base_url="https://openrouter.ai/api/v1", default_model="openai/gpt-6-luna-pro", enable_failover=False)
+        captured_payloads = []
+
+        class _FakeResp:
+            def __init__(self, payload, status_code=200):
+                self._payload = payload
+                self.status_code = status_code
+                self.text = json.dumps(payload)
+
+            def json(self):
+                return self._payload
+
+        def _fake_post(url, headers=None, json=None, timeout=None):
+            captured_payloads.append(json)
+            if len(captured_payloads) == 1:
+                # Simulate reasoning-only truncated answer (empty content!)
+                return _FakeResp({"choices": [{"message": {"content": "", "reasoning": "Thinking in English..."}}]})
+            return _FakeResp({"choices": [{"message": {"content": "Escolta'm una cosa, avui tot perfecte!"}}]})
+
+        with patch("src.llm_endpoints.client.requests.post", side_effect=_fake_post):
+            res1 = client.call(prompt="Hola", system_prompt="Eres Pep", response_format={})
+            res2 = client.call(prompt="Hola", system_prompt="Eres Pep", response_format={})
+
+        self.assertIsNone(res1)  # Must NOT leak "Thinking in English..."!
+        self.assertEqual(res2, "Escolta'm una cosa, avui tot perfecte!")
+        self.assertNotIn("response_format", captured_payloads[0])
+        self.assertNotIn("response_format", captured_payloads[1])
+
+    def test_all_25_narrator_avatar_assets_exist_and_render_circular_png(self):
+        from src.tools.notifications.email_visuals import load_narrator_avatar_png, _resolve_narrator_asset_path
+        from src.tools.notifications.football_narrators import FOOTBALL_NARRATORS
+
+        for p in FOOTBALL_NARRATORS:
+            asset_p = _resolve_narrator_asset_path(p.id)
+            self.assertTrue(os.path.exists(asset_p), f"Missing narrator caricature asset: {asset_p}")
+            png_bytes = load_narrator_avatar_png(p.id, p.name, p.accent_color, size=160)
+            self.assertIsNotNone(png_bytes)
+            self.assertTrue(png_bytes.startswith(b"\x89PNG"))
+            with Image.open(io.BytesIO(png_bytes)) as im:
+                self.assertEqual(im.size, (160, 160))
+
+    def test_autopilot_generate_daily_chronicle_offline_fallback_never_returns_none(self):
+        from src.tools.strategy_engine.autopilot import AutopilotRunner
+
+        runner = AutopilotRunner.__new__(AutopilotRunner)
+        runner.mode = "FULL_AUTO"
+        runner.dry_run = True
+        runner.trigger_phase = "MORNING_FULL"
+        runner.memory = None
+
+        fake_client = MagicMock()
+        fake_client.call.return_value = None  # Simulates total LLM outage returning None!
+
+        ctx = {
+            "team_name": "Demo FC",
+            "league_name": "Liga Demo",
+            "date": "2026-11-22",
+            "target_jornada_num": 14,
+            "current_cash": 5_000_000,
+            "available_max_bid": 8_000_000,
+            "league_bulletin": {},
+        }
+        plan = {
+            "lineup": {"formation": "4-4-2", "slots": [{"nombre": "Pedri"}]},
+            "market_bids": [],
+            "all_sales": [],
+            "clause_snipes": [],
+            "defensive_shields": [],
+            "preventive_listings": [],
+        }
+
+        with patch("src.tools.strategy_engine.autopilot.TieredLLMRouter.get_client", return_value=fake_client):
+            text, meta = runner._generate_daily_chronicle(
+                ctx=ctx,
+                plan=plan,
+                execution_results=[],
+                pending=[],
+                projected_cash=5_000_000,
+                is_solvent=True,
+                force_narrator_id="puyal",
+            )
+
+        self.assertEqual(meta["id"], "puyal")
+        self.assertEqual(meta["language"], "ca")
+        self.assertNotEqual(text.strip().lower(), "none")
+        self.assertIn("Onze titular", text)
+        # Verify response_format={} was passed to disable forced json_object mode
+        _, call_kwargs = fake_client.call.call_args
+        self.assertEqual(call_kwargs.get("response_format"), {})
 
     def test_dispatch_cycle_report_attaches_inline_cids_in_mime_related(self):
         summary = _sample_cycle_summary()
@@ -196,8 +358,10 @@ class TestEmailNotificationsAndVisuals(unittest.TestCase):
         self.assertIn("multipart/alternative", content_types)
         self.assertIn("text/plain", content_types)
         self.assertIn("text/html", content_types)
+        self.assertIn("image/png", content_types)
         self.assertIn("<hero_banner>", cids)
         self.assertIn("<tactical_pitch>", cids)
+        self.assertIn("<narrator_avatar>", cids)
 
     def test_rival_negotiations_card_and_buyer_badge_render_in_email_html(self):
         summary = _sample_cycle_summary()

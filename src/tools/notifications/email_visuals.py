@@ -174,7 +174,7 @@ def build_animated_hero_gif(
     team_name: str,
     league_name: str,
     trigger_label: str,
-    active_archetype: str = "LIQUIDITY_VULTURE_PRO",
+    active_archetype: str = "HYBRID_RANK_PREDATOR",
     llm_label: str = "GEMINI 4 HYDROGEN",
 ) -> Optional[bytes]:
     """
@@ -521,3 +521,114 @@ def build_animated_pitch_gif(
         frames_rgb.append(composed.resize((W, H), Image.Resampling.LANCZOS))
 
     return _encode_gif(frames_rgb, duration_ms=105)
+
+
+def _hex_to_rgb(hex_color: str, default: Tuple[int, int, int] = (245, 185, 66)) -> Tuple[int, int, int]:
+    s = str(hex_color or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except ValueError:
+            pass
+    return default
+
+
+def _resolve_narrator_asset_path(persona_id: str) -> str:
+    clean = str(persona_id or "").strip().lower()
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    candidates = [
+        os.path.join(repo_root, "assets", "narrators", f"{clean}.png"),
+        os.path.join(".", "assets", "narrators", f"{clean}.png"),
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return candidates[0]
+
+
+def load_narrator_avatar_png(
+    persona_id: str,
+    name: str = "",
+    accent_hex: str = "#f5b942",
+    size: int = 160,
+    bg_hex: str = "#0b172a",
+) -> Optional[bytes]:
+    """
+    Loads the pre-rendered editorial caricature PNG for `persona_id` from
+    `assets/narrators/<id>.png` and frames it inside a crisp anti-aliased circle
+    with a colored accent ring on a solid dark card background (ensuring circular
+    rendering even in Outlook / email clients that strip CSS `border-radius`).
+    Falls back cleanly to a stylized Pillow monogram badge if the PNG asset is missing.
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageOps
+    except Exception:
+        return None
+
+    accent_rgb = _hex_to_rgb(accent_hex, (245, 185, 66))
+    bg_rgb = _hex_to_rgb(bg_hex, (11, 23, 42))
+
+    # Supersample 2x for razor-sharp anti-aliased circular edge & ring on transparent background
+    S = max(128, int(size) * 2)
+    pad = int(S * 0.04)
+    ring_w = max(6, int(S * 0.032))
+    inner_pad = pad + ring_w
+
+    canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    # Subtle colored outer glow inside transparent bounds
+    draw.ellipse(
+        [max(0, pad - 4), max(0, pad - 4), min(S - 1, S - pad + 4), min(S - 1, S - pad + 4)],
+        fill=(*accent_rgb, 68),
+    )
+
+    asset_path = _resolve_narrator_asset_path(persona_id)
+    loaded_img = None
+    if persona_id and os.path.exists(asset_path):
+        try:
+            with Image.open(asset_path) as raw_im:
+                loaded_img = raw_im.convert("RGBA")
+        except Exception:
+            loaded_img = None
+
+    inner_box_size = S - 2 * inner_pad
+    if loaded_img is not None:
+        fitted = ImageOps.fit(
+            loaded_img,
+            (inner_box_size, inner_box_size),
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.45),
+        )
+        mask = Image.new("L", (inner_box_size, inner_box_size), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, inner_box_size - 1, inner_box_size - 1], fill=255)
+        canvas.paste(fitted, (inner_pad, inner_pad), mask)
+    else:
+        # Clean stylized monogram fallback
+        draw.ellipse(
+            [inner_pad, inner_pad, S - inner_pad, S - inner_pad],
+            fill=_blend_rgb(bg_rgb, accent_rgb, 0.16),
+        )
+        words = [w for w in str(name or persona_id or "FC").replace('"', "").split() if w]
+        initials = (words[0][0] + (words[-1][0] if len(words) > 1 else "")).upper()[:2]
+        f_init = _load_font(int(S * 0.34), bold=True)
+        tw = draw.textlength(initials, font=f_init)
+        draw.text(
+            ((S - tw) / 2, S * 0.29),
+            initials,
+            font=f_init,
+            fill=(248, 250, 252, 255),
+        )
+
+    # Crisp accent ring on top
+    draw.ellipse(
+        [pad, pad, S - pad, S - pad],
+        outline=(*accent_rgb, 255),
+        width=ring_w,
+    )
+
+    out_im = canvas.resize((int(size), int(size)), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    out_im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
