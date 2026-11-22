@@ -411,8 +411,8 @@ class _StrategySettingsMeta(type):
 
     @property
     def ACTIVE_ARCHETYPE(cls) -> str:
-        """Active quantitative strategy archetype (e.g. ADAPTIVE_LIFECYCLE, GALACTICOS_CORE, etc.)."""
-        return _get_config_var("ACTIVE_ARCHETYPE", "LIQUIDITY_VULTURE_PRO")
+        """Active quantitative strategy archetype (e.g. HYBRID_RANK_PREDATOR, ADAPTIVE_LIFECYCLE, etc.)."""
+        return _get_config_var("ACTIVE_ARCHETYPE", "HYBRID_RANK_PREDATOR")
 
     @property
     def PROTECT_PILLARS_ABSOLUTE(cls) -> bool:

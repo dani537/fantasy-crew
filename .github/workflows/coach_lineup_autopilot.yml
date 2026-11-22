@@ -55,7 +55,7 @@ jobs:
       LLM_MODEL: ${{ vars.LLM_MODEL || secrets.LLM_MODEL }}
       LLM_BASE_URL: ${{ vars.LLM_BASE_URL || secrets.LLM_BASE_URL }}
       GEMINI_MODEL_DAILY: ${{ vars.GEMINI_MODEL_DAILY || 'gemini-4-hydrogen' }}
-      ACTIVE_ARCHETYPE: ${{ vars.ACTIVE_ARCHETYPE || 'LIQUIDITY_VULTURE_PRO' }}
+      ACTIVE_ARCHETYPE: ${{ vars.ACTIVE_ARCHETYPE || 'HYBRID_RANK_PREDATOR' }}
       SCORE_TYPE: ${{ vars.SCORE_TYPE || secrets.SCORE_TYPE || '5' }}
       LANGUAGE: ${{ vars.LANGUAGE || 'es' }}
       GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS || secrets.GMAIL_ADRESS || vars.GMAIL_ADDRESS || vars.GMAIL_ADRESS }}

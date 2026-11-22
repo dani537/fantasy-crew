@@ -389,6 +389,7 @@ class PortfolioOptimizer:
         untouchable_ids: Set[int],
         force_sell_ids: Optional[Set[int]] = None,
         max_slots: Optional[int] = None,
+        is_in_round_active: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Selects at most `K = rules.market_max_user_sales` (e.g., 5) players to list on the market:
@@ -527,8 +528,21 @@ class PortfolioOptimizer:
                 rem_pool = [x for x in rem_pool if x["player_id"] != picked["player_id"]]
 
         # Priority 2: Active disposals (`want_sell`) in remaining slots
+        # During IN_ROUND_ACTIVE with zero projected debt, avoid exposing healthy STRUCTURAL_STARTERs
+        # to stale weekend Computer offers before their match finishes.
         disposals = sorted(
-            [c for c in candidates if c["want_sell"] and c["player_id"] not in selected_pids],
+            [
+                c for c in candidates
+                if c["want_sell"]
+                and c["player_id"] not in selected_pids
+                and not (
+                    is_in_round_active
+                    and projected_max_debt_eur <= 0.0
+                    and c["role"] == "STRUCTURAL_STARTER"
+                    and c["player_id"] not in forced
+                    and int(npv_by_pid.get(c["player_id"], {}).get("absence_days_est", 0) or 0) == 0
+                )
+            ],
             key=lambda x: (x["role"] != "STRUCTURAL_STARTER", x["market_price"]),
             reverse=True,
         )
@@ -802,6 +816,7 @@ class PortfolioOptimizer:
                     purchase_price=purchase_p if purchase_p > 0 else None,
                     point_shadow_value_eur=pt_shadow,
                     clauses_open=eff_clauses_open,
+                    natural_pos=best_ln,
                 )
                 npv_by_pid[pid] = npv_res
 
@@ -854,23 +869,77 @@ class PortfolioOptimizer:
         working_cash = float(current_cash)
         spec_max_days = int(getattr(arch, "speculative_hold_days_max", StrategySettings.SPECULATIVE_HOLD_DAYS_MAX) if arch else StrategySettings.SPECULATIVE_HOLD_DAYS_MAX)
         hold_decay_eur = int(getattr(arch, "hold_decay_penalty_eur", 80_000) if arch else 80_000)
+        is_in_round_active = bool(phase_ctx is not None and getattr(phase_ctx, "phase_name", "") == "IN_ROUND_ACTIVE")
 
         if sq_pids:
-            live_board_best_xp_by_line: Dict[str, float] = {ln: 0.0 for ln in LINES}
+            # Build strictly actionable market board alternatives (excluding unaffordable/troll rival showcase prices
+            # like 3x VM asks, low-starter bench fluff, blacklisted/self-sold targets, and own listings)
+            sq_val_init = float(sum(safe_num(p, 0.0) for p in sq_pr))
+            mkt_vm_lookup: Dict[int, Tuple[float, float]] = {}
+            if df_market_all is not None and not df_market_all.empty and "player_id" in df_market_all.columns:
+                _mp_col = df_market_all["player_id"].tolist()
+                _pr_col = df_market_all["precio"].tolist() if "precio" in df_market_all.columns else [0] * len(_mp_col)
+                _sb_col = df_market_all["subida_24h"].tolist() if "subida_24h" in df_market_all.columns else [0] * len(_mp_col)
+                for _mp, _pr, _sb in zip(_mp_col, _pr_col, _sb_col):
+                    try:
+                        _mpi = int(float(_mp))
+                        if _mpi > 0:
+                            mkt_vm_lookup[_mpi] = (safe_num(_pr, 0.0), safe_num(_sb, 0.0))
+                    except (TypeError, ValueError):
+                        continue
+
+            actionable_board_listings: List[Tuple[float, Dict[str, float]]] = []
             if market_listings_df is not None and not market_listings_df.empty and "player_id" in market_listings_df.columns:
-                for raw_lpid in market_listings_df["player_id"].tolist():
+                _lb_pids = market_listings_df["player_id"].tolist()
+                _lb_pr = market_listings_df["precio_mercado_dia"].tolist() if "precio_mercado_dia" in market_listings_df.columns else [0] * len(_lb_pids)
+                _lb_ask = (
+                    market_listings_df["ask_price"].tolist()
+                    if "ask_price" in market_listings_df.columns
+                    else (market_listings_df["precio_salida_o_oferta"].tolist() if "precio_salida_o_oferta" in market_listings_df.columns else _lb_pr)
+                )
+                _lb_sel = (
+                    market_listings_df["seller_name"].tolist()
+                    if "seller_name" in market_listings_df.columns
+                    else (market_listings_df["vendedor_o_origen"].tolist() if "vendedor_o_origen" in market_listings_df.columns else ["Mercado"] * len(_lb_pids))
+                )
+                for raw_lpid, raw_lpr, raw_lask, raw_lsel in zip(_lb_pids, _lb_pr, _lb_ask, _lb_sel):
                     try:
                         lpid = int(float(raw_lpid))
                     except (TypeError, ValueError):
                         continue
-                    if lpid in original_owned_ids:
+                    if lpid <= 0 or lpid in original_owned_ids or lpid in blacklist_buys:
+                        continue
+                    lsel = str(raw_lsel or "Mercado").strip()
+                    if lsel == my_manager_name:
                         continue
                     lx = xp_idx.get(lpid)
-                    if lx and lx.get("is_available", False):
-                        for ln in self.xp_engine.get_valid_lines(lpid):
-                            v_ln = float(lx.get(f"xp_{ln}", lx.get("xp_best", 0.0)))
-                            if v_ln > live_board_best_xp_by_line[ln]:
-                                live_board_best_xp_by_line[ln] = v_ln
+                    if not lx or not lx.get("is_available", False):
+                        continue
+                    if float(lx.get("p_start", 0.0)) < 0.60:
+                        continue
+                    vm_c, sub_c = mkt_vm_lookup.get(lpid, (safe_num(raw_lpr, 0.0), 0.0))
+                    if vm_c <= 0:
+                        vm_c = safe_num(raw_lpr, 0.0)
+                    if vm_c <= 0:
+                        continue
+                    ask_c = safe_num(raw_lask, vm_c)
+                    if ask_c <= 0:
+                        ask_c = vm_c
+                    efr_c = float(efr_map.get(lpid, sub_c * 2.4))
+                    if lpid in recent_sold and lpid not in priority_buys and not (sub_c >= 40_000 and efr_c >= 80_000):
+                        continue
+                    is_rival_l = lsel not in ("Mercado", "Libre", "None", "nan", "")
+                    if is_rival_l:
+                        # Exclude rival showcase / troll asking prices (> 1.22x VM) and falling rivals
+                        if ask_c > vm_c * 1.22 or (sub_c <= -20_000.0 and efr_c <= -50_000.0):
+                            continue
+                    eff_cost = max(vm_c, ask_c) if is_rival_l else vm_c
+                    xp_by_ln = {
+                        ln: float(lx.get(f"xp_{ln}", lx.get("xp_best", 0.0)))
+                        for ln in self.xp_engine.get_valid_lines(lpid)
+                    }
+                    if xp_by_ln:
+                        actionable_board_listings.append((eff_cost, xp_by_ln))
 
             fit_count = sum(1 for pid in sq_pids if xp_idx.get(pid, {}).get("is_available", False))
             gk_count = sum(1 for pid, pos_s in zip(sq_pids, sq_pos) if "GK" in self.xp_engine.get_valid_lines(pid, pos_s))
@@ -954,12 +1023,20 @@ class PortfolioOptimizer:
 
                 is_forced = (pid in forced_sells)
                 was_claused_premium = (purchase_p >= 1.20 * price) and (held_days < 8)
+                is_severe_crash = bool(efr_72h <= -135_000.0 and subida <= -50_000.0)
                 is_depreciating = (
                     (efr_72h <= -65_000.0 or subida <= -40_000.0)
                     if role == "STRUCTURAL_STARTER"
                     else (efr_72h <= -35_000.0 or subida <= -15_000.0)
                 )
-                board_best_here = max((live_board_best_xp_by_line.get(ln, 0.0) for ln in valid_lns_p), default=0.0)
+                reachable_after_sale = max(0.0, working_cash) + offer_amt + (0.20 * sq_val_init if can_use_credit else 0.0)
+                board_best_here = 0.0
+                for c_cost, c_xps in actionable_board_listings:
+                    if c_cost <= reachable_after_sale:
+                        for ln in valid_lns_p:
+                            v_ln = c_xps.get(ln, 0.0)
+                            if v_ln > board_best_here:
+                                board_best_here = v_ln
                 needs_slot_or_liquidity = (
                     (len(sq_pids) - len(sold_ids) >= eff_max_squad - 1)
                     or (working_cash < 2_500_000.0 and board_best_here > xp_best + 0.85)
@@ -1015,15 +1092,38 @@ class PortfolioOptimizer:
                     and offer_pct >= -0.045
                 )
 
-                min_hold_days = 8 if was_claused_premium else (4 if role == "STRUCTURAL_STARTER" else 2)
+                min_hold_days = 8 if was_claused_premium else (6 if (role == "STRUCTURAL_STARTER" and not is_severe_crash) else 2)
                 can_proactively_rotate = (not is_avail) or is_depreciating or needs_slot_or_liquidity
-                starter_churn_guard = not (
+                # Never dump a healthy starting-XI piece during IN_ROUND_ACTIVE (before their match finishes!)
+                # or lock in a realized loss while sitting on >= 2.5M idle cash with open roster slots.
+                in_round_starter_freeze = bool(
+                    is_in_round_active
+                    and is_avail
+                    and (role == "STRUCTURAL_STARTER" or pid in core_xi_ids)
+                    and working_cash >= 0.0
+                    and not is_severe_crash
+                )
+                idle_cash_loss_guard = bool(
                     is_avail
                     and role == "STRUCTURAL_STARTER"
-                    and pid in core_xi_ids
-                    and board_best_here < xp_best + 0.65
-                    and efr_72h > -100_000.0
-                    and working_cash >= 0.0
+                    and working_cash >= 2_500_000.0
+                    and (len(sq_pids) - len(sold_ids) < eff_max_squad - 1)
+                    and purchase_p > 0
+                    and offer_amt < purchase_p * 0.96
+                    and efr_72h > -120_000.0
+                    and not is_severe_crash
+                )
+                starter_churn_guard = not (
+                    in_round_starter_freeze
+                    or idle_cash_loss_guard
+                    or (
+                        is_avail
+                        and role == "STRUCTURAL_STARTER"
+                        and pid in core_xi_ids
+                        and board_best_here < xp_best + 0.70
+                        and efr_72h > -115_000.0
+                        and working_cash >= 0.0
+                    )
                 )
 
                 if not is_avail:
@@ -1459,6 +1559,7 @@ class PortfolioOptimizer:
             untouchable_ids=untouchables,
             force_sell_ids=forced_sells,
             max_slots=self.rules.market_max_user_sales,
+            is_in_round_active=is_in_round_active,
         )
 
         return {

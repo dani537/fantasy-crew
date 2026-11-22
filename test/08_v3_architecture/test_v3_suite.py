@@ -1192,6 +1192,189 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
         res = env._score_locked_round(99)
         self.assertEqual(res["points"], 21)
 
+    def test_v310_antichurn_troll_rival_filter_in_round_freeze_and_multipos_scarcity(self):
+        """
+        Regression test for the 2026-11-21 Ángel Pérez failure mode:
+        1. Inflated rival showcase asks (>1.22x VM, e.g. 15.3M on a 5.2M VM player) must NOT
+           bypass `starter_churn_guard` when evaluating healthy STRUCTURAL_STARTER disposals.
+        2. Versatile multiposition players (DF/MF/FW) must be priced on primary-line scarcity
+           with a versatility premium instead of being penalized as ABUNDANT across all 3 lines,
+           and free-agent reinvestment wait rounds must stay strictly positive (> 0.0).
+        3. Healthy STRUCTURAL_STARTERs must NOT be dumped via NPV_OPTIMAL_DISPOSAL during
+           IN_ROUND_ACTIVE (before their match finishes) or at a realized loss while sitting on
+           abundant idle cash (>= 2.5M) — while injured or severely crashing assets still sell.
+        4. Flat-momentum rival direct transfers must cap overbid <= 12%.
+        """
+        from src.tools.strategy_engine.replacement_cost import MarketScarcityEngine, evaluate_hold_vs_sell_npv
+        from src.tools.strategy_engine.auction_model import AuctionBidModel
+        from src.tools.strategy_engine.xp_model import ExpectedPointsEngine
+        from src.tools.strategy_engine.league_rules import RoundPhaseContext
+
+        # 1. Multiposition scarcity must reward versatility (blended cost >= single-pos peer)
+        #    and reinvestment wait rounds must never collapse to 0.0
+        rows_mkt = [
+            {"player_id": 39885, "nombre": "Versatile_FW", "posicion": "Delantero", "precio": 2_650_000, "propietario_liga": "Dani SR", "estado": "ok"},
+        ]
+        xp_rows = [
+            {"player_id": 39885, "natural_pos": "FW", "valid_lines": "DF,FW,MF", "is_available": True, "estado": "ok", "p_start": 1.0, "p_start_healthy": 1.0, "xp_best": 3.8, "xp_healthy": 3.8},
+        ]
+        # Populate many cheap free DF/MF peers, but scarce FW peers
+        for k in range(15):
+            rows_mkt.append({"player_id": 7000 + k, "nombre": f"FreeDF_{k}", "posicion": "Defensa", "precio": 1_200_000, "propietario_liga": "Libre", "estado": "ok"})
+            xp_rows.append({"player_id": 7000 + k, "natural_pos": "DF", "valid_lines": "DF", "is_available": True, "estado": "ok", "p_start": 0.9, "p_start_healthy": 0.9, "xp_best": 4.0, "xp_healthy": 4.0})
+        for k in range(2):
+            rows_mkt.append({"player_id": 7100 + k, "nombre": f"FreeFW_{k}", "posicion": "Delantero", "precio": 3_400_000, "propietario_liga": "Libre", "estado": "ok"})
+            xp_rows.append({"player_id": 7100 + k, "natural_pos": "FW", "valid_lines": "FW", "is_available": True, "estado": "ok", "p_start": 0.9, "p_start_healthy": 0.9, "xp_best": 3.9, "xp_healthy": 3.9})
+
+        sc = MarketScarcityEngine(pd.DataFrame(rows_mkt), pd.DataFrame(xp_rows), my_manager_name="Dani SR")
+        prof_multi = sc.compute_replacement_profile(39885, "FW", 3.8, 2_650_000, valid_lines={"DF", "MF", "FW"})
+        prof_single = sc.compute_replacement_profile(39885, "FW", 3.8, 2_650_000, valid_lines={"FW"})
+        self.assertEqual(prof_multi.n_free_comparable, prof_single.n_free_comparable)
+        self.assertEqual(prof_multi.scarcity_tier, "SCARCE")
+        self.assertGreater(prof_multi.blended_replacement_cost_eur, prof_single.blended_replacement_cost_eur)
+
+        _, wait_r, _ = sc.best_achievable_reinvestment_details(
+            budget_eur=2_725_200, valid_lines={"DF", "MF", "FW"}, clauses_open=False, primary_pos="FW"
+        )
+        self.assertGreaterEqual(wait_r, 0.25)
+
+        npv_ap = evaluate_hold_vs_sell_npv(
+            player_id=39885,
+            current_date="2026-11-21",
+            market_price=2_650_000,
+            sale_offer_eur=2_725_200,
+            efr_72h=-72_000,
+            is_available=True,
+            estado="ok",
+            xp_current=3.8,
+            xp_healthy=3.8,
+            p_start_healthy=1.0,
+            valid_lines={"DF", "MF", "FW"},
+            bench_backup_xp=2.2,
+            scarcity_engine=sc,
+            purchase_price=3_075_639,
+            clauses_open=False,
+            natural_pos="FW",
+        )
+        self.assertFalse(npv_ap["recommend_sell"], f"Healthy versatile starter wrongly flagged SELL: {npv_ap}")
+
+        # 2. Full PortfolioOptimizer test: troll 15.3M rival listing + IN_ROUND_ACTIVE + 4.59M idle cash
+        #    must NEVER sell a healthy STRUCTURAL_STARTER at a realized loss!
+        xp_eng = ExpectedPointsEngine(multipos_csv_path="/tmp/nonexistent.csv", live_delta_path="", live_user_path="")
+        xp_eng.update_multipos_map({"39885": ["DF", "MF", "FW"]})
+        opt = PortfolioOptimizer(xp_engine=xp_eng)
+
+        sq_list = [
+            {"player_id": 1, "nombre": "GK1", "posicion": "Portero", "precio": 3_160_000, "subida_24h": 0, "estado": "ok", "acquired_date": "2026-08-20", "precio_compra": 3_000_000},
+            {"player_id": 2, "nombre": "DF1", "posicion": "Defensa", "precio": 4_030_000, "subida_24h": 0, "estado": "ok", "acquired_date": "2026-11-01", "precio_compra": 4_000_000},
+            {"player_id": 3, "nombre": "DF2", "posicion": "Defensa", "precio": 2_060_000, "subida_24h": 0, "estado": "ok", "acquired_date": "2026-11-01", "precio_compra": 2_000_000},
+            {"player_id": 4, "nombre": "DF3", "posicion": "Defensa", "precio": 1_640_000, "subida_24h": 0, "estado": "ok", "acquired_date": "2026-11-01", "precio_compra": 1_600_000},
+            {"player_id": 5, "nombre": "DF4", "posicion": "Defensa", "precio": 1_060_000, "subida_24h": 0, "estado": "ok", "acquired_date": "2026-11-01", "precio_compra": 1_000_000},
+            {"player_id": 6, "nombre": "MF1", "posicion": "Centrocampista", "precio": 18_590_000, "subida_24h": 120_000, "estado": "ok", "acquired_date": "2026-11-18", "precio_compra": 18_000_000},
+            {"player_id": 7, "nombre": "MF2", "posicion": "Centrocampista", "precio": 6_220_000, "subida_24h": 50_000, "estado": "ok", "acquired_date": "2026-11-18", "precio_compra": 6_000_000},
+            {"player_id": 8, "nombre": "MF3", "posicion": "Centrocampista", "precio": 5_650_000, "subida_24h": 10_000, "estado": "ok", "acquired_date": "2026-09-20", "precio_compra": 5_000_000},
+            {"player_id": 9, "nombre": "MF4", "posicion": "Centrocampista", "precio": 3_030_000, "subida_24h": 10_000, "estado": "ok", "acquired_date": "2026-11-10", "precio_compra": 3_000_000},
+            {"player_id": 10, "nombre": "FW1", "posicion": "Delantero", "precio": 6_240_000, "subida_24h": 60_000, "estado": "ok", "acquired_date": "2026-11-14", "precio_compra": 6_200_000},
+            {"player_id": 39885, "nombre": "Ángel Pérez", "posicion": "Delantero", "precio": 2_650_000, "subida_24h": -30_000, "estado": "ok", "acquired_date": "2026-11-15", "precio_compra": 3_075_639},
+            {"player_id": 12, "nombre": "BenchFW", "posicion": "Delantero", "precio": 1_690_000, "subida_24h": 0, "estado": "ok", "acquired_date": "2026-11-10", "precio_compra": 1_700_000},
+        ]
+        troll_rival = {"player_id": 19862, "nombre": "TrollStar", "posicion": "Centrocampista", "precio": 5_230_000, "subida_24h": 50_000, "estado": "ok", "propietario_liga": "Birra München"}
+        df_sq = pd.DataFrame(sq_list)
+        df_sq["propietario_liga"] = "Dani SR"
+        df_all = pd.concat([df_sq, pd.DataFrame([troll_rival])], ignore_index=True)
+        listings = pd.DataFrame([
+            {"player_id": 19862, "jugador": "TrollStar", "seller_name": "Birra München", "precio_mercado_dia": 5_230_000, "ask_price": 15_320_000},
+        ])
+        pmap = {"Portero": "GK", "Defensa": "DF", "Centrocampista": "MF", "Delantero": "FW"}
+        xp_all = []
+        for _, r in df_all.iterrows():
+            pid_r = int(r["player_id"])
+            ln = pmap[r["posicion"]]
+            xv = 6.5 if pid_r == 19862 else (3.8 if pid_r == 39885 else (3.0 if pid_r in (5, 12) else 5.0))
+            vlines = "DF,FW,MF" if pid_r == 39885 else ln
+            xp_all.append({
+                "player_id": pid_r, "natural_pos": ln, "best_line": "DF" if pid_r == 39885 else ln,
+                "valid_lines": vlines, "is_available": True, "estado": "ok",
+                "p_start": 1.0 if pid_r == 39885 else 0.90, "p_start_healthy": 1.0 if pid_r == 39885 else 0.90,
+                "xp_best": xv, "xp_healthy": xv,
+                "xp_GK": xv if "GK" in vlines else 0.0,
+                "xp_DF": xv if "DF" in vlines else 0.0,
+                "xp_MF": xv if "MF" in vlines else 0.0,
+                "xp_FW": xv if "FW" in vlines else 0.0,
+            })
+
+        phase_in_round = RoundPhaseContext(
+            now_ts=pd.Timestamp("2026-11-21 09:04:00"),
+            phase_name="IN_ROUND_ACTIVE",
+            target_jornada_num=14,
+            active_in_progress_jornada=13,
+            next_kickoff_ts=pd.Timestamp("2026-11-27 21:00:00"),
+            clause_lock_ts=pd.Timestamp("2026-11-25 21:00:00"),
+            active_round_end_ts=pd.Timestamp("2026-11-23 23:00:00"),
+            hours_to_kickoff=156.0,
+            days_to_kickoff=6,
+            hours_to_clause_lock=108.0,
+            is_kickoff_day=False,
+            must_be_solvent_now=False,
+            clauses_open=False,
+            can_use_credit_leverage=True,
+            is_international_break=False,
+            is_schedule_placeholder=False,
+        )
+        plan = opt.generate_daily_plan(
+            current_date="2026-11-21",
+            my_manager_name="Dani SR",
+            current_cash=4_592_874.0,
+            squad_df=df_sq,
+            df_market_all=df_all,
+            market_listings_df=listings,
+            xp_table=pd.DataFrame(xp_all),
+            efr_map={39885: -85_000.0},
+            active_offers_map={39885: 2_725_200.0},
+            phase_ctx=phase_in_round,
+            clauses_open=False,
+        )
+        sold_pids = {int(s["player_id"]) for s in plan["routine_sales"]}
+        listed_pids = {int(p["player_id"]) for p in plan["preventive_listings"]}
+        self.assertNotIn(39885, sold_pids, "Healthy starter sold during IN_ROUND_ACTIVE due to troll rival listing!")
+        self.assertNotIn(39885, listed_pids, "Healthy starter listed in escaparate during IN_ROUND_ACTIVE with zero debt!")
+
+        # 3. Flat-momentum rival transfer overbid must stay <= 12% even under aggressive chaser multipliers
+        am = AuctionBidModel()
+        riv_neg = am.compute_optimal_bid(
+            player_id=1952,
+            market_price=4_030_000,
+            asking_price=5_240_000,
+            subida_24h=0.0,
+            efr_72h=10_000.0,
+            delta_xp_xi=0.95,
+            p_start=0.85,
+            seller_is_rival=True,
+            idle_cash_eur=15_000_000.0,
+            overbid_cap_mult=1.26,
+            core_bid_aggression=1.18,
+        )
+        if riv_neg["should_bid"]:
+            self.assertLessEqual(
+                riv_neg["bid_amount"],
+                int(4_030_000 * 1.121),
+                f"Flat-momentum rival bid exceeded 12% cap: {riv_neg}",
+            )
+        riv_skip = am.compute_optimal_bid(
+            player_id=1952,
+            market_price=4_030_000,
+            asking_price=5_500_000,
+            subida_24h=0.0,
+            efr_72h=10_000.0,
+            delta_xp_xi=0.95,
+            p_start=0.85,
+            seller_is_rival=True,
+            idle_cash_eur=15_000_000.0,
+            overbid_cap_mult=1.26,
+            core_bid_aggression=1.18,
+        )
+        self.assertFalse(riv_skip["should_bid"], f"Should skip +36% flat-momentum rival ask: {riv_skip}")
+
 
 if __name__ == "__main__":
     unittest.main()

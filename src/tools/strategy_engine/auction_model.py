@@ -175,6 +175,9 @@ class AuctionBidModel:
             rival_overbid_cap = float(np.clip(0.18 * float(overbid_cap_mult) * float(core_bid_aggression), 0.12, 0.30))
             if is_materially_falling:
                 rival_overbid_cap = min(rival_overbid_cap, 0.05)
+            elif float(subida_24h) <= 15_000.0 and float(delta_xp_xi) < 1.35:
+                # Cap overpays to direct rivals on flat/stagnant non-elite upgrades (avoid +25% rival transfers)
+                rival_overbid_cap = min(rival_overbid_cap, 0.12)
             max_rational_rival_bid = min(intrinsic_value * 0.96, vm * (1.0 + rival_overbid_cap))
             effective_floor = max(vm, ask)
 

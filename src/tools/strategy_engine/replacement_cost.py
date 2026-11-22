@@ -381,6 +381,7 @@ class MarketScarcityEngine:
         pos = _norm_pos(natural_pos)
         lines = valid_lines or {pos}
         target_mask = _lines_to_bitmask(lines) or LINE_BIT.get(pos, 4)
+        primary_mask = LINE_BIT.get(pos, target_mask)
         target_xp = max(1.5, float(xp_healthy))
         cache_key = (int(player_id), pos, round(target_xp, 3), int(round(market_price)), target_mask)
         cached = self._rep_cache.get(cache_key)
@@ -407,10 +408,12 @@ class MarketScarcityEngine:
             self._rep_cache[cache_key] = prof
             return prof
 
+        # Compare scarcity against the player's primary/active line (never union all alt lines,
+        # otherwise versatile DF/MF/FW players get penalized as "ABUNDANT" against 90% of LaLiga!)
         peer_mask = (
             (self._u_pid != int(player_id))
             & (self._u_xp_healthy >= comparable_xp_floor)
-            & ((self._u_pos_mask & target_mask) != 0)
+            & ((self._u_pos_mask & primary_mask) != 0)
         )
         free_prices = self._u_precio[peer_mask & self._u_is_free_avail]
         rival_clauses = self._u_eff_clause[peer_mask & self._u_is_rival_unlocked_avail]
@@ -438,7 +441,9 @@ class MarketScarcityEngine:
             clause_cost = own_reclause_equiv
 
         free_weight = 0.0 if n_free_comp == 0 else float(np.exp(-wait_days / 9.0))
-        blended_cost = free_weight * free_cost + (1.0 - free_weight) * clause_cost
+        # Multiposition versatility adds real MILP tactical optionality value (+6% for 2 lines, +12% for 3+ lines)
+        versatility_mult = 1.0 + 0.06 * min(2, max(0, len(lines) - 1))
+        blended_cost = (free_weight * free_cost + (1.0 - free_weight) * clause_cost) * versatility_mult
 
         if n_free_comp == 0:
             tier = "IRREPLACEABLE_FREE"
@@ -472,6 +477,7 @@ class MarketScarcityEngine:
         clauses_open: bool = True,
         point_shadow_value_eur: float = 85_000.0,
         horizon_rounds: int = 6,
+        primary_pos: Optional[str] = None,
     ) -> Tuple[float, float, float]:
         """
         Given `budget_eur` proceeds from selling a player today, estimates:
@@ -482,7 +488,10 @@ class MarketScarcityEngine:
         if len(self._u_pid) == 0 or budget_eur <= 150_000:
             return 2.2, 1.0, 0.0
 
-        target_mask = _lines_to_bitmask(valid_lines) or 15
+        if primary_pos:
+            target_mask = LINE_BIT.get(_norm_pos(primary_pos), 0) or _lines_to_bitmask(valid_lines) or 15
+        else:
+            target_mask = _lines_to_bitmask(valid_lines) or 15
         cache_key = (
             int(round(budget_eur)),
             target_mask,
@@ -509,7 +518,8 @@ class MarketScarcityEngine:
             k_slots = max(5, int(self.rules.market_free_slots))
             p_hit = 1.0 - float((1.0 - min(0.95, k_slots / max(k_slots, self.n_free_total))) ** k_top)
             wait_days = float(np.clip(1.0 / max(1e-3, p_hit), 1.0, 21.0))
-            free_wait_rounds = float(np.clip(np.floor(wait_days / 7.0), 0.0, 3.0))
+            # Continuous matchday wait accounting for +1 day sealed-auction settlement (never 0.0 instant swap)
+            free_wait_rounds = float(np.clip((wait_days + 1.0) / 7.0, 0.25, 3.0))
 
         free_net_eur = max(0.0, float(horizon_rounds) - free_wait_rounds) * best_free_xp * float(point_shadow_value_eur)
 
@@ -643,6 +653,7 @@ def evaluate_hold_vs_sell_npv(
     horizon_rounds: int = 6,
     point_shadow_value_eur: float = 85_000.0,
     clauses_open: bool = True,
+    natural_pos: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates the 6-round Net Present Value (in Euro-equivalents) of HOLDING vs SELLING player `i`:
@@ -651,10 +662,10 @@ def evaluate_hold_vs_sell_npv(
       - Accounts for best achievable reinvestment xP in the current free/clause market.
       - Penalizes selling scarce pillars by the forward-looking replacement spread `max(0, C_replace - O_i)`.
     """
-    natural_pos = sorted(valid_lines)[0] if valid_lines else "MF"
+    eff_nat_pos = _norm_pos(natural_pos) if natural_pos else (sorted(valid_lines)[0] if valid_lines else "MF")
     rep = scarcity_engine.compute_replacement_profile(
         player_id=player_id,
-        natural_pos=natural_pos,
+        natural_pos=eff_nat_pos,
         xp_healthy=xp_healthy,
         market_price=market_price,
         valid_lines=valid_lines,
@@ -710,6 +721,7 @@ def evaluate_hold_vs_sell_npv(
         clauses_open=clauses_open,
         point_shadow_value_eur=point_shadow_value_eur,
         horizon_rounds=horizon_rounds,
+        primary_pos=eff_nat_pos,
     )
     w_r = min(float(horizon_rounds), float(wait_rounds))
     sell_points_6r = w_r * float(bench_backup_xp) + max(0.0, horizon_rounds - w_r) * float(reinvest_xp)
@@ -728,9 +740,17 @@ def evaluate_hold_vs_sell_npv(
     )
 
     net_sell_advantage_eur = npv_sell_eur - npv_hold_eur
-    # Healthy regular starters face auction execution risk + overbid friction (`3.5%`), whereas injured/non-starters use tighter hurdle (`1.5%`)
-    is_healthy_starter = bool(is_available and absence_days == 0 and xp_healthy >= max(4.0, scarcity_engine.p60_starter_xp * 0.90))
-    hurdle_eur = max(140_000.0, market_price * 0.035) if is_healthy_starter else max(65_000.0, market_price * 0.015)
+    # Healthy regular starters face auction execution risk + overbid friction + breakout option value (`5.5%`),
+    # whereas injured/non-starters use a tighter hurdle (`1.5%`) for fast speculative rotation.
+    is_healthy_starter = bool(
+        is_available
+        and absence_days == 0
+        and (
+            xp_healthy >= max(4.0, scarcity_engine.p60_starter_xp * 0.90)
+            or (p_start_healthy >= 0.75 and xp_healthy >= max(3.5, scarcity_engine.p60_starter_xp * 0.80))
+        )
+    )
+    hurdle_eur = max(220_000.0, market_price * 0.055) if is_healthy_starter else max(65_000.0, market_price * 0.015)
     recommend_sell = bool(net_sell_advantage_eur > hurdle_eur)
 
     realized_acq_delta = (float(sale_offer_eur) - float(purchase_price)) if (purchase_price and purchase_price > 0) else None
