@@ -726,6 +726,60 @@ class TestEmailNotificationsAndVisuals(unittest.TestCase):
         self.assertIn("Boletín de Noticias de tu Liga", plain_out)
         self.assertIn("Clausulazo: RivalUnit pagó 6,560,000 € por El Hilali", plain_out)
 
+    def test_staged_chamber_and_pre_close_outcomes_render_in_email_and_silent_policy(self):
+        summary = _sample_cycle_summary()
+        summary["plan"]["market_bids"] = []
+        summary["staged_pre_close_bids"] = [
+            {
+                "player_id": 40552, "nombre": "Iker Luque", "position": "MF",
+                "bid_0_rivals": 1_423_500, "bid_1_rival": 0, "bid_2plus_rivals": 0, "bid_blind": 1_446_427,
+                "is_backup": False,
+            },
+            {
+                "player_id": 10276, "nombre": "Cucho", "position": "FW",
+                "bid_0_rivals": 4_160_000, "bid_1_rival": 4_420_000, "bid_2plus_rivals": 4_790_000, "bid_blind": 4_390_000,
+                "is_backup": True,
+            },
+        ]
+        summary["pre_close_outcomes_today"] = [
+            {"nombre": "Ndukwe", "status": "EXECUTED", "live_rivals_seen": "0", "executed_amount": 1_713_100, "execution_detail": "0 rivales"},
+            {"nombre": "Hugo Álvarez", "status": "SKIPPED_CONTESTED", "live_rivals_seen": "2+", "executed_amount": 0, "execution_detail": "2+ rivales"},
+        ]
+        html_out = NotificationHub._build_email_html(
+            summary=summary,
+            pending=[],
+            team_name=summary["team_name"],
+            league_name=summary["league_name"],
+            trigger_label="MORNING_FULL",
+            phase_name="OPEN_TRADING",
+            inline_cids=set(),
+        )
+        self.assertIn("En la Recámara (disparo automático a las 06:57)", html_out)
+        self.assertIn("Iker Luque", html_out)
+        self.assertIn("RESERVA", html_out)
+        self.assertIn("Ejecutado hoy a las 06:57 (Sniper Pre-Cierre)", html_out)
+        self.assertIn("1,713,100 €", html_out)
+
+        hub = NotificationHub()
+        with patch.object(hub, "send_telegram") as m_tg, patch.object(hub, "send_email") as m_em:
+            # Silent on OK
+            r_ok = hub.dispatch_pre_close_report(
+                {"close_date": "2026-11-30", "dry_run": False, "outcomes": [{"nombre": "Ndukwe", "status": "EXECUTED", "executed_amount": 1_713_100}]},
+                channel_override="SILENT_ON_OK",
+            )
+            self.assertFalse(r_ok["sent"])
+            m_tg.assert_not_called()
+            m_em.assert_not_called()
+
+            # Alerts on Error even under SILENT_ON_OK
+            r_err = hub.dispatch_pre_close_report(
+                {"close_date": "2026-11-30", "dry_run": False, "error": "HTTP 500", "outcomes": []},
+                channel_override="SILENT_ON_OK",
+            )
+            self.assertTrue(r_err["has_error"])
+            m_tg.assert_called_once()
+            m_em.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

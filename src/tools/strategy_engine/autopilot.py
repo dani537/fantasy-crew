@@ -53,6 +53,7 @@ from src.llm_endpoints.router import TieredLLMRouter
 
 VALID_TRIGGER_PHASES = (
     "MORNING_FULL",
+    "PRE_MARKET_CLOSE",
     "POST_ROUND_SETTLEMENT",
     "PRE_CLAUSE_LOCK",
     "PRE_KICKOFF_SOLVENCY",
@@ -541,6 +542,7 @@ class AutopilotRunner:
             recent_sold_ids=ctx.get("recent_sold_ids"),
             causal_standings_ctx=causal_standings_ctx,
             llm_overrides=supervisor_res.get("overrides"),
+            compute_pre_close_ladders=(self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT")),
         )
 
         # 4. Guardrails v3 Validation
@@ -808,6 +810,14 @@ class AutopilotRunner:
                     execution_results.append({"type": "DEFENSIVE_SHIELD", "target": sh.get("nombre", str(sh)), "res": {"status": "ERROR", "detail": str(e)}})
 
         # 5D. Autonomous Market Bids (Guarded against duplicate outgoing bids & live available_max_bid!)
+        #     When DEFER_COMPUTER_BIDS_TO_PRE_CLOSE=True in MORNING_FULL:
+        #       - Rival direct offers execute immediately (rivals negotiate during the day).
+        #       - Computer ('Mercado') targets are staged in `Pujas_Recamara` for the 06:57 sniper.
+        staged_pre_close_bids: List[Dict[str, Any]] = []
+        defer_computer_bids = (
+            bool(StrategySettings.DEFER_COMPUTER_BIDS_TO_PRE_CLOSE)
+            and self.trigger_phase == "MORNING_FULL"
+        )
         if self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT"):
             can_bid = (
                 self.mode == "FULL_AUTO"
@@ -820,7 +830,73 @@ class AutopilotRunner:
                     for ob in (ctx.get("outgoing_bids") or [])
                     if int(ob.get("offer_id", 0) or 0) not in cancelled_outgoing_ids
                 }
-                for b in approved_plan.get("market_bids", []):
+                if defer_computer_bids:
+                    blocked_bid_pids = {
+                        int(blk.get("player_id") or 0)
+                        for blk in (validated.get("blocked") or [])
+                        if str(blk.get("action_type") or "") == "MARKET_BID"
+                    }
+                    raw_staged = list(approved_plan.get("staged_pre_close_bids") or [])
+                    if not raw_staged:
+                        # Fallback if optimizer was mocked in unit tests without `staged_pre_close_bids`
+                        raw_staged = [
+                            {
+                                **b,
+                                "priority_rank": idx,
+                                "is_backup": False,
+                                "bid_0_rivals": int(b.get("bid_0_rivals") or b.get("amount") or 0),
+                                "bid_1_rival": int(b.get("bid_1_rival") or b.get("amount") or 0),
+                                "bid_2plus_rivals": int(b.get("bid_2plus_rivals") or b.get("amount") or 0),
+                                "bid_blind": int(b.get("bid_blind") or b.get("amount") or 0),
+                            }
+                            for idx, b in enumerate(approved_plan.get("market_bids") or [], start=1)
+                            if str(b.get("seller", "Mercado") or "Mercado").strip() in ("Mercado", "Libre", "", "None")
+                        ]
+                    for sc in raw_staged:
+                        spid = int(sc.get("player_id") or 0)
+                        if spid <= 0 or spid in acquired_pids_now or spid in blocked_bid_pids:
+                            continue
+                        staged_pre_close_bids.append(sc)
+
+                    settle_ctx = approved_plan.get("settlement_context") or {}
+                    close_date_s = str(settle_ctx.get("close_date") or "").strip()[:10]
+                    if not close_date_s:
+                        try:
+                            close_date_s = (
+                                datetime.date.fromisoformat(str(ctx["date"])[:10]) + datetime.timedelta(days=1)
+                            ).isoformat()
+                        except Exception:
+                            close_date_s = (_now_local() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+                    if not self.dry_run:
+                        n_staged = self.memory.stage_pre_close_bids(staged_pre_close_bids, close_date=close_date_s)
+                        for sc in staged_pre_close_bids:
+                            execution_results.append({
+                                "type": "STAGED_PRE_CLOSE_BID",
+                                "target": sc.get("nombre", f"ID {sc.get('player_id')}"),
+                                "player_id": int(sc.get("player_id") or 0),
+                                "amount": int(sc.get("bid_blind") or sc.get("amount") or 0),
+                                "res": {
+                                    "status": "ARMED_IN_CHAMBER",
+                                    "close_date": close_date_s,
+                                    "bid_0": int(sc.get("bid_0_rivals") or 0),
+                                    "bid_1": int(sc.get("bid_1_rival") or 0),
+                                    "bid_2p": int(sc.get("bid_2plus_rivals") or 0),
+                                    "bid_blind": int(sc.get("bid_blind") or sc.get("amount") or 0),
+                                    "staged_count": n_staged,
+                                },
+                            })
+                    # Keep ONLY rival direct offers in immediate `approved_plan["market_bids"]`
+                    bids_to_execute_now = [
+                        b for b in (approved_plan.get("market_bids") or [])
+                        if str(b.get("seller", "Mercado") or "Mercado").strip() not in ("Mercado", "Libre", "", "None")
+                    ]
+                    approved_plan["market_bids"] = bids_to_execute_now
+                    approved_plan["staged_pre_close_bids"] = staged_pre_close_bids
+                else:
+                    bids_to_execute_now = list(approved_plan.get("market_bids") or [])
+
+                for b in bids_to_execute_now:
                     try:
                         b_pid = int(b["player_id"])
                         b_amt = int(b["amount"])
@@ -998,6 +1074,12 @@ class AutopilotRunner:
             self.memory.record_agent_activity_batch(audit_entries)
 
         league_bulletin = ctx.get("league_bulletin") or {}
+        # Load outcomes executed ~1h ago by the 06:57 PRE_MARKET_CLOSE sniper (so the 08:00 chronicle reports them!)
+        today_close_iso = _now_local().strftime("%Y-%m-%d") if self.use_live_delta else str(ctx.get("date") or "")[:10]
+        pre_close_outcomes_today = [
+            row for row in self.memory.get_staged_bids_for_close_date(today_close_iso)
+            if str(row.get("status") or "").upper() != "ARMED"
+        ]
 
         # 7. Unified Daily Chronicle narrated by a random iconic football personality
         daily_summary_text = ""
@@ -1014,6 +1096,8 @@ class AutopilotRunner:
                 posture=final_mods.to_dict(),
                 supervisor_res=supervisor_res,
                 rival_negotiations=rival_negotiations,
+                staged_pre_close_bids=staged_pre_close_bids,
+                pre_close_outcomes_today=pre_close_outcomes_today,
             )
 
         cycle_summary = {
@@ -1031,6 +1115,8 @@ class AutopilotRunner:
             "supervisor_report": supervisor_res,
             "rival_negotiations": rival_negotiations,
             "league_bulletin": league_bulletin,
+            "staged_pre_close_bids": staged_pre_close_bids,
+            "pre_close_outcomes_today": pre_close_outcomes_today,
             "available_max_bid_initial": int(base_max_bid),
             "available_max_bid_effective": int(max(0.0, live_available_max_bid)),
             "high_value_clause_alerts": high_value_clause_alerts,
@@ -1117,6 +1203,7 @@ class AutopilotRunner:
             "CLAUSE_DEFERRED": ("CLAUSULA_POSPUESTA", clauses_by_name),
             "DEFENSIVE_SHIELD": ("BLINDAJE", shields_by_name),
             "MARKET_BID": ("PUJA_MERCADO", bids_by_name),
+            "STAGED_PRE_CLOSE_BID": ("RECAMARA_PUJA", {}),
             "LINEUP_SYNC": ("ALINEACION", {}),
             "MARKET_LISTING_SYNC": ("ESCAPARATE_VENTA", {}),
         }
@@ -1194,6 +1281,12 @@ class AutopilotRunner:
                 detail_s = (
                     f"{meta.get('regime')} | Seller={meta.get('seller')} | VM={int(meta.get('market_price') or 0):,}€ | "
                     f"xP={meta.get('xp_best')} (+{meta.get('delta_xp_xi')}) | EFR72h={int(meta.get('efr_72h') or 0):+,}€"
+                )
+            elif ex_type == "STAGED_PRE_CLOSE_BID":
+                detail_s = (
+                    f"Recámara cierre {res_obj.get('close_date', '')} | "
+                    f"0r={int(res_obj.get('bid_0') or 0):,}€ · 1r={int(res_obj.get('bid_1') or 0):,}€ · "
+                    f"2+r={int(res_obj.get('bid_2p') or 0):,}€ · ciegas={int(res_obj.get('bid_blind') or 0):,}€"
                 )
             elif ex_type in ("SOLVENCY_SALE", "ROUTINE_SALE") and meta:
                 detail_s = (
@@ -1624,6 +1717,8 @@ class AutopilotRunner:
         rival_negotiations: Optional[Dict[str, Any]] = None,
         projected_cash_with_pending: Optional[float] = None,
         force_narrator_id: Optional[str] = None,
+        staged_pre_close_bids: Optional[List[Dict[str, Any]]] = None,
+        pre_close_outcomes_today: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """
         Generates a single unified, humorous, strictly factual closing chronicle narrated by a
@@ -1708,6 +1803,18 @@ class AutopilotRunner:
             f"{(p_info.get('extra') or {}).get('llm_rationale') or p_info.get('rationale') or 'Equilibrado'}"
         )
 
+        staged_str = ", ".join(
+            f"{b['nombre']} (0 riv: {_eur(b.get('bid_0_rivals') or b.get('amount'))} / ciegas: {_eur(b.get('bid_blind') or b.get('amount'))}"
+            f"{' [reserva]' if b.get('is_backup') else ''})"
+            for b in (staged_pre_close_bids or [])
+        )
+        pre_close_str = ", ".join(
+            f"{r.get('nombre')} [{r.get('status')}]"
+            f"{' ' + _eur(r.get('executed_amount')) if int(r.get('executed_amount') or 0) > 0 else ''}"
+            f"{' (' + str(r.get('live_rivals_seen')) + ' riv)' if r.get('live_rivals_seen') else ''}"
+            for r in (pre_close_outcomes_today or [])
+        )
+
         eff_max_bid = int((rival_negotiations or {}).get("effective_available_max_bid", ctx.get("available_max_bid", 0)) or 0)
         facts: Dict[str, Any] = {
             "team_name": ctx.get("team_name", "Mi Equipo"),
@@ -1725,6 +1832,8 @@ class AutopilotRunner:
             "formation": lu.get("formation", "4-4-2"),
             "xi_names": xi_names,
             "bids": bids,
+            "staged_bids": staged_str,
+            "pre_close_outcomes": pre_close_str,
             "sales": sales,
             "rival_neg": rival_str,
             "clauses": clauses,

@@ -54,6 +54,9 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID || vars.TELEGRAM_ALLOWED_CHAT_ID }}
       AUTOPILOT_MODE: ${{ github.event.inputs.autopilot_mode || vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
+      DEFER_COMPUTER_BIDS_TO_PRE_CLOSE: ${{ vars.DEFER_COMPUTER_BIDS_TO_PRE_CLOSE || 'false' }}
+      LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'false' }}
+      PRE_CLOSE_BACKUP_SLOTS: ${{ vars.PRE_CLOSE_BACKUP_SLOTS || '2' }}
 
     steps:
       - name: 📥 Checkout Repository

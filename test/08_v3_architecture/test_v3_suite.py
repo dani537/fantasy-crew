@@ -1375,6 +1375,324 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
         )
         self.assertFalse(riv_skip["should_bid"], f"Should skip +36% flat-momentum rival ask: {riv_skip}")
 
+    def test_auction_bid_ladder_conditional_pricing(self):
+        from src.tools.strategy_engine.auction_model import AuctionBidModel
+
+        am = AuctionBidModel()
+        # 1. Pure speculative flip: 0 rivals bids tightly near VM (+jitter); >=1 rival skips (Winner's Curse protection)
+        spec_ladder = am.compute_bid_ladder(
+            player_id=40552,
+            market_price=2_000_000,
+            asking_price=2_000_000,
+            subida_24h=35_000,
+            efr_72h=95_000,
+            delta_xp_xi=0.0,
+            p_start=0.50,
+            idle_cash_eur=10_000_000,
+        )
+        self.assertTrue(spec_ladder["should_stage"])
+        self.assertGreater(spec_ladder["bid_0_rivals"], 2_000_000)
+        self.assertLessEqual(spec_ladder["bid_0_rivals"], 2_006_000, "0-rival spec bid should stay surgical near VM+jitter")
+        self.assertEqual(spec_ladder["bid_1_rival"], 0, "Contested low-edge spec flip must be skipped")
+        self.assertEqual(spec_ladder["bid_2plus_rivals"], 0, "Multi-rival low-edge spec flip must be skipped")
+        self.assertGreaterEqual(spec_ladder["bid_blind"], spec_ladder["bid_0_rivals"])
+
+        # 2. Core XI upgrade: monotonic 0_rivals < 1_rival <= 2plus_rivals, all <= intrinsic_value
+        core_ladder = am.compute_bid_ladder(
+            player_id=10276,
+            market_price=4_000_000,
+            asking_price=4_000_000,
+            subida_24h=90_000,
+            efr_72h=180_000,
+            delta_xp_xi=1.40,
+            p_start=0.92,
+            idle_cash_eur=16_000_000,
+        )
+        self.assertGreater(core_ladder["bid_0_rivals"], 4_000_000)
+        self.assertLessEqual(core_ladder["bid_0_rivals"], int(4_000_000 * 1.027))
+        self.assertGreater(core_ladder["bid_1_rival"], core_ladder["bid_0_rivals"])
+        self.assertGreaterEqual(core_ladder["bid_2plus_rivals"], core_ladder["bid_1_rival"])
+        self.assertLess(core_ladder["bid_2plus_rivals"], core_ladder["eval_blind"]["intrinsic_value"])
+
+    def test_staged_bid_chamber_lifecycle_and_user_veto(self):
+        import sqlite3
+        import tempfile
+        import os
+        from src.tools.strategy_engine.strategy_memory import StrategyMemoryLedger
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            db_p = os.path.join(tmpd, "chamber.db")
+            mem = StrategyMemoryLedger(db_path=db_p, sync_sheets=False)
+            n = mem.stage_pre_close_bids(
+                [
+                    {
+                        "player_id": 1001, "nombre": "Objetivo A", "position": "MF", "regime": "CORE_XI_UPGRADE",
+                        "market_price": 3_000_000, "ask_price": 3_000_000, "until_ts": 2_000_000_000,
+                        "bid_0_rivals": 3_004_000, "bid_1_rival": 3_210_000, "bid_2plus_rivals": 3_420_000, "bid_blind": 3_180_000,
+                    },
+                    {
+                        "player_id": 1002, "nombre": "Objetivo B", "position": "DF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 1_000_000, "ask_price": 1_000_000, "until_ts": 2_000_000_000,
+                        "bid_0_rivals": 1_003_000, "bid_1_rival": 0, "bid_2plus_rivals": 0, "bid_blind": 1_018_000,
+                    },
+                ],
+                close_date="2026-11-30",
+            )
+            self.assertEqual(n, 2)
+
+            # Simulate user manually setting Objetivo B to CANCELAR in Sheets
+            with sqlite3.connect(db_p) as conn:
+                conn.execute("UPDATE Pujas_Recamara SET status='CANCELAR' WHERE stage_id='2026-11-30_1002'")
+                conn.commit()
+
+            armed = mem.get_armed_pre_close_bids(close_date="2026-11-30")
+            self.assertEqual([int(r["player_id"]) for r in armed], [1001])
+
+            # Re-staging same close_date preserves manual veto on 1002
+            n2 = mem.stage_pre_close_bids(
+                [
+                    {"player_id": 1001, "nombre": "Objetivo A", "position": "MF", "bid_0_rivals": 3_005_000, "bid_blind": 3_180_000, "until_ts": 2_000_000_000},
+                    {"player_id": 1002, "nombre": "Objetivo B", "position": "DF", "bid_0_rivals": 1_003_000, "bid_blind": 1_018_000, "until_ts": 2_000_000_000},
+                ],
+                close_date="2026-11-30",
+            )
+            self.assertEqual(n2, 1)
+            all_rows = mem.get_staged_bids_for_close_date("2026-11-30")
+            by_pid = {int(r["player_id"]): r["status"] for r in all_rows}
+            self.assertEqual(by_pid[1001], "ARMED")
+            self.assertEqual(by_pid[1002], "CANCELLED_BY_USER")
+
+            # Batch outcome update
+            upd = mem.update_staged_bids_batch([
+                {"stage_id": "2026-11-30_1001", "status": "EXECUTED", "live_rivals_seen": "0", "executed_amount": 3_005_000, "execution_detail": "OK"}
+            ])
+            self.assertEqual(upd, 1)
+            self.assertEqual(mem.get_armed_pre_close_bids(close_date="2026-11-30"), [])
+
+    def test_morning_full_defers_computer_bids_and_executes_rival_offers(self):
+        import tempfile
+        import os
+        from unittest.mock import MagicMock, patch
+        import pandas as pd
+        from src.tools.strategy_engine.autopilot import AutopilotRunner
+        from src.tools.strategy_engine.strategy_memory import StrategyMemoryLedger
+        from src.tools.strategy_engine.league_rules import RoundPhaseContext
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            db_p = os.path.join(tmpd, "defer.db")
+            mem = StrategyMemoryLedger(db_path=db_p, sync_sheets=False)
+            now_ts = pd.Timestamp("2026-11-29 08:05:00")
+            phase_ctx = RoundPhaseContext(
+                now_ts=now_ts, phase_name="OPEN_TRADING", target_jornada_num=14,
+                active_in_progress_jornada=None, next_kickoff_ts=pd.Timestamp("2026-12-04 21:00:00"),
+                clause_lock_ts=pd.Timestamp("2026-12-02 21:00:00"), active_round_end_ts=None,
+                hours_to_kickoff=132.9, days_to_kickoff=5, hours_to_clause_lock=84.9,
+                is_kickoff_day=False, must_be_solvent_now=False, clauses_open=True,
+                can_use_credit_leverage=True, is_international_break=False, is_schedule_placeholder=False,
+            )
+            sq_df = pd.DataFrame([
+                {"player_id": 10, "nombre": "Pilar", "posicion": "Centrocampista", "precio": 5_000_000, "subida_24h": 50_000, "estado": "ok", "propietario_liga": "Demo FC"}
+            ])
+            fake_ctx = {
+                "date": "2026-11-29", "team_name": "Demo FC", "team_id": 111, "league_name": "Demo",
+                "league_id": 1, "current_cash": 8_000_000.0, "is_solvent": True, "is_live_api": True,
+                "squad_df": sq_df,
+                "market_today_df": sq_df.copy(),
+                "listings_df": pd.DataFrame(), "offers_map": {}, "offer_id_by_pid": {}, "offers_meta_by_pid": {},
+                "rival_incoming_offers": [], "incoming_counter_offers": [], "outgoing_bids": [],
+                "available_max_bid": 15_000_000, "committed_bids_eur": 0, "league_bulletin": {},
+                "currently_listed_pids": set(), "manager_id_by_name": {"Rival FC": 999},
+                "sell_locked_ids": set(), "clause_locked_ids": set(), "phase_ctx": phase_ctx,
+                "target_jornada_num": 14, "is_kickoff_day": False, "days_to_kickoff": 5,
+                "indebted_rivals": set(), "league_median_max_bid": 20_000_000.0, "max_rival_pp": 25_000_000.0,
+                "directives": {"untouchable_ids": set(), "force_sell_ids": set(), "blacklist_buy_ids": set(), "priority_target_ids": set()},
+                "standings_snapshot": {"my_rank": 5, "total_managers": 15, "my_points": 500, "leader_points": 600, "second_points": 580, "podium_points": 560, "rounds_settled": 13, "my_net_worth": 60_000_000, "leader_net_worth": 70_000_000},
+            }
+            fake_plan = {
+                "starting_cash": 8_000_000, "post_sales_cash": 8_000_000, "clauses_open": True,
+                "is_kickoff_day": False, "can_use_credit_leverage": True,
+                "routine_sales": [], "solvency_sales": [], "all_sales": [],
+                "market_bids": [
+                    {"action_type": "MARKET_BID", "player_id": 501, "nombre": "Libre Mercado", "position": "MF", "seller": "Mercado", "market_price": 2_000_000, "amount": 2_120_000, "delta_xp_xi": 0.9, "win_prob_est": 0.72, "regime": "CORE_XI_UPGRADE"},
+                    {"action_type": "MARKET_BID", "player_id": 502, "nombre": "Objetivo Rival", "position": "FW", "seller": "Rival FC", "market_price": 3_000_000, "amount": 3_150_000, "delta_xp_xi": 1.1, "win_prob_est": 0.50, "regime": "RIVAL_DIRECT"},
+                ],
+                "staged_pre_close_bids": [
+                    {"player_id": 501, "nombre": "Libre Mercado", "position": "MF", "seller": "Mercado", "market_price": 2_000_000, "ask_price": 2_000_000, "until_ts": 1796018400, "bid_0_rivals": 2_005_000, "bid_1_rival": 2_140_000, "bid_2plus_rivals": 2_280_000, "bid_blind": 2_120_000, "amount": 2_120_000, "regime": "CORE_XI_UPGRADE", "priority_rank": 1, "is_backup": False, "context": {"close_date": "2026-11-30"}},
+                ],
+                "settlement_context": {"close_date": "2026-11-30", "until_ts": 1796018400},
+                "clause_snipes": [], "defensive_shields": [], "preventive_listings": [], "asset_theses": [],
+                "scarcity_summary": {"free_ge_5m": 8, "free_ge_10m": 2},
+                "lineup": {"formation": "4-4-2", "player_ids": [10], "slots": [], "expected_points": 45.0},
+            }
+
+            mock_actions = MagicMock()
+            mock_actions.place_bid.return_value = {"status": "OK"}
+            with patch.dict(os.environ, {"DEFER_COMPUTER_BIDS_TO_PRE_CLOSE": "true"}):
+                runner = AutopilotRunner(mode="FULL_AUTO", db_path=db_p, dry_run=False, today_date="2026-11-29", trigger_phase="MORNING_FULL", use_live_delta=False)
+                runner.memory = mem
+                with patch.object(runner, "load_active_context", return_value=fake_ctx), \
+                     patch.object(runner.optimizer, "generate_daily_plan", return_value=fake_plan), \
+                     patch("src.tools.strategy_engine.autopilot.BiwengerMarketActions", return_value=mock_actions), \
+                     patch("src.tools.strategy_engine.autopilot.TieredLLMRouter.get_client", return_value=None):
+                    res = runner.execute_cycle(generate_briefing=False, send_notifications=False)
+
+            # ONLY rival direct offer (502 -> seller_user_id=999) was sent immediately; Computer bid (501) was staged!
+            self.assertEqual(mock_actions.place_bid.call_count, 1)
+            _, kw = mock_actions.place_bid.call_args
+            self.assertEqual(kw["player_id"], 502)
+            self.assertEqual(kw["seller_user_id"], 999)
+            self.assertEqual([int(b["player_id"]) for b in res["plan"]["market_bids"]], [502])
+            self.assertEqual([int(b["player_id"]) for b in res["staged_pre_close_bids"]], [501])
+            armed = mem.get_armed_pre_close_bids(close_date="2026-11-30")
+            self.assertEqual([int(r["player_id"]) for r in armed], [501])
+
+    def test_pre_market_close_sniper_ladder_cascade_guards_and_idempotency(self):
+        import tempfile
+        import os
+        from unittest.mock import MagicMock, patch
+        from src.tools.strategy_engine.strategy_memory import StrategyMemoryLedger
+        from src.tools.scheduler.pre_market_close import PreMarketCloseSniper
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            db_p = os.path.join(tmpd, "sniper.db")
+            mem = StrategyMemoryLedger(db_path=db_p, sync_sheets=False)
+            close_ts = 1_800_000_000
+
+            # 1. Stage 4 cartridges:
+            #   #1 Spec flip (bid_1_rival=0 -> skipped when 1 rival appears!)
+            #   #2 Core XI (injured in CDN -> ABORTED_INJURED!)
+            #   #3 Backup Spec flip (0 rivals -> cascades and wins at surgical bid_0_rivals!)
+            #   #4 Core XI (1 rival -> executes at bid_1_rival!)
+            mem.stage_pre_close_bids(
+                [
+                    {
+                        "player_id": 11, "nombre": "Flip Disputado", "position": "MF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 1_500_000, "ask_price": 1_500_000, "until_ts": close_ts, "priority_rank": 1,
+                        "bid_0_rivals": 1_503_000, "bid_1_rival": 0, "bid_2plus_rivals": 0, "bid_blind": 1_525_000,
+                        "context": {"is_kickoff_day_at_settlement": False, "safe_debt_cap": 3_000_000, "reserve_buf": 200_000, "max_bids_allowed": 2, "team_max_size": 25},
+                    },
+                    {
+                        "player_id": 12, "nombre": "Lesionado Hoy", "position": "DF", "regime": "CORE_XI_UPGRADE",
+                        "market_price": 3_000_000, "ask_price": 3_000_000, "until_ts": close_ts, "priority_rank": 2,
+                        "bid_0_rivals": 3_015_000, "bid_1_rival": 3_200_000, "bid_2plus_rivals": 3_400_000, "bid_blind": 3_180_000,
+                        "context": {"is_kickoff_day_at_settlement": False, "safe_debt_cap": 3_000_000, "reserve_buf": 200_000, "max_bids_allowed": 2, "team_max_size": 25},
+                    },
+                    {
+                        "player_id": 13, "nombre": "Reserva Libre", "position": "FW", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 1_200_000, "ask_price": 1_200_000, "until_ts": close_ts, "priority_rank": 3,
+                        "bid_0_rivals": 1_203_500, "bid_1_rival": 0, "bid_2plus_rivals": 0, "bid_blind": 1_230_000,
+                        "context": {"is_kickoff_day_at_settlement": False, "safe_debt_cap": 3_000_000, "reserve_buf": 200_000, "max_bids_allowed": 2, "team_max_size": 25},
+                    },
+                    {
+                        "player_id": 14, "nombre": "Titular Disputado", "position": "MF", "regime": "CORE_XI_UPGRADE",
+                        "market_price": 4_000_000, "ask_price": 4_000_000, "until_ts": close_ts, "priority_rank": 4,
+                        "bid_0_rivals": 4_020_000, "bid_1_rival": 4_310_000, "bid_2plus_rivals": 4_650_000, "bid_blind": 4_200_000,
+                        "context": {"is_kickoff_day_at_settlement": False, "safe_debt_cap": 3_000_000, "reserve_buf": 200_000, "max_bids_allowed": 2, "team_max_size": 25},
+                    },
+                ],
+                close_date="2026-11-30",
+            )
+
+            live_snap = {
+                "league_id": 1, "user_id": 2, "balance": 6_000_000.0, "available_max_bid": 9_000_000.0,
+                "committed_bids_eur": 0, "owned_pids": {99}, "squad_size": 15, "own_comp_bid_pids": set(),
+                "comp_sales_by_pid": {
+                    11: {"player_id": 11, "ask_price": 1_500_000, "until_ts": close_ts, "raw_bid_count": 1},
+                    12: {"player_id": 12, "ask_price": 3_000_000, "until_ts": close_ts, "raw_bid_count": 0},
+                    13: {"player_id": 13, "ask_price": 1_200_000, "until_ts": close_ts, "raw_bid_count": None},
+                    14: {"player_id": 14, "ask_price": 4_000_000, "until_ts": close_ts, "raw_bid_count": 1},
+                },
+                "market_close_ts": close_ts, "market_has_live_bid_signal": True,
+                "cdn_status_by_pid": {11: "ok", 12: "injured", 13: "ok", 14: "ok"},
+                "elapsed_sec": 0.4,
+            }
+
+            # A. Window guards (outside > 60m and missed <= 30s)
+            sniper_early = PreMarketCloseSniper(
+                mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                memory_ledger=mem, until_fetcher=lambda: close_ts,
+                clock_fn=lambda: close_ts - 7200.0,
+            )
+            r_early = sniper_early.execute(close_date="2026-11-30", notify=False)
+            self.assertFalse(r_early["triggered"])
+            self.assertIn("OUTSIDE_PRE_CLOSE_WINDOW", r_early["reason"])
+
+            sniper_late = PreMarketCloseSniper(
+                mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                memory_ledger=mem, until_fetcher=lambda: close_ts,
+                clock_fn=lambda: close_ts - 20.0,
+            )
+            r_late = sniper_late.execute(close_date="2026-11-30", notify=False)
+            self.assertFalse(r_late["triggered"])
+            self.assertIn("MISSED_CLOSE_WINDOW", r_late["reason"])
+
+            # B. Precision sleep & live-rivals execution + silent-on-OK notification
+            now_box = [float(close_ts - 240)]  # 4 min before close -> should sleep 60s until T-180s
+            slept = []
+            def _fake_sleep(sec: float):
+                slept.append(sec)
+                now_box[0] += sec
+
+            mock_actions = MagicMock()
+            mock_actions.place_bid.return_value = {"status": "OK"}
+            with patch.dict(os.environ, {"LIVE_BID_COUNT_ENABLED": "true", "PRE_CLOSE_NOTIFY_CHANNEL": "SILENT_ON_OK"}):
+                sniper = PreMarketCloseSniper(
+                    mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                    memory_ledger=mem, market_actions=mock_actions,
+                    live_fetcher=lambda: live_snap, until_fetcher=lambda: close_ts,
+                    clock_fn=lambda: now_box[0], sleep_fn=_fake_sleep,
+                )
+                res = sniper.execute(close_date="2026-11-30", notify=True)
+
+            self.assertTrue(res["triggered"])
+            self.assertAlmostEqual(sum(slept), 60.0, delta=0.5)
+            self.assertEqual(res["bids_placed"], 2)
+            self.assertFalse(res["notifications"]["sent"], "SILENT_ON_OK must stay completely silent on success")
+            by_pid = {int(o["player_id"]): o for o in res["outcomes"]}
+            self.assertEqual(by_pid[11]["status"], "SKIPPED_CONTESTED")
+            self.assertEqual(by_pid[12]["status"], "ABORTED_INJURED")
+            self.assertEqual(by_pid[13]["status"], "EXECUTED")
+            self.assertEqual(by_pid[13]["executed_amount"], 1_203_500)
+            self.assertEqual(by_pid[14]["status"], "EXECUTED")
+            self.assertEqual(by_pid[14]["executed_amount"], 4_310_000)
+
+            # C. Idempotency: second run does nothing
+            res_dup = sniper.execute(close_date="2026-11-30", notify=False)
+            self.assertFalse(res_dup["triggered"])
+            self.assertIn(res_dup["reason"], ("ALREADY_DONE", "NO_ARMED_BIDS"))
+
+            # D. Blind fallback + kickoff-day negative balance solvency abort
+            mem.stage_pre_close_bids(
+                [
+                    {
+                        "player_id": 21, "nombre": "Solo Caja Viernes", "position": "FW", "regime": "CORE_XI_UPGRADE",
+                        "market_price": 2_000_000, "ask_price": 2_000_000, "until_ts": close_ts, "priority_rank": 1,
+                        "bid_0_rivals": 2_004_000, "bid_1_rival": 2_150_000, "bid_2plus_rivals": 2_300_000, "bid_blind": 2_110_000,
+                        "context": {"is_kickoff_day_at_settlement": True, "safe_debt_cap": 0, "reserve_buf": 0, "max_bids_allowed": 3, "team_max_size": 25},
+                    },
+                ],
+                close_date="2026-12-04",
+            )
+            debt_snap = {
+                **live_snap,
+                "balance": -500_000.0,
+                "comp_sales_by_pid": {21: {"player_id": 21, "ask_price": 2_000_000, "until_ts": close_ts, "raw_bid_count": None}},
+                "cdn_status_by_pid": {21: "ok"},
+            }
+            mock_actions2 = MagicMock()
+            with patch.dict(os.environ, {"LIVE_BID_COUNT_ENABLED": "false"}):
+                sniper_ko = PreMarketCloseSniper(
+                    mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                    memory_ledger=mem, market_actions=mock_actions2,
+                    live_fetcher=lambda: debt_snap, until_fetcher=lambda: close_ts,
+                    clock_fn=lambda: float(close_ts - 120),
+                )
+                res_ko = sniper_ko.execute(close_date="2026-12-04", skip_sleep=True, notify=False)
+            self.assertEqual(res_ko["bids_placed"], 0)
+            self.assertEqual(res_ko["outcomes"][0]["status"], "ABORTED_SOLVENCY")
+            self.assertEqual(res_ko["outcomes"][0]["live_rivals_seen"], "BLIND")
+            mock_actions2.place_bid.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -262,6 +262,27 @@ class NotificationHub:
             lines.append("\nPujas Autónomas:")
             for b in plan["market_bids"]:
                 lines.append(f"  - {b['nombre']} ({b['position']}): {int(b['amount']):,} € (VM {int(b['market_price']):,} €)")
+        if summary.get("staged_pre_close_bids"):
+            lines.append("\nEn la Recámara (disparo automático 06:57 antes del cierre):")
+            for sc in summary["staged_pre_close_bids"]:
+                b0 = int(sc.get("bid_0_rivals") or sc.get("amount") or 0)
+                b1 = int(sc.get("bid_1_rival") or 0)
+                b2 = int(sc.get("bid_2plus_rivals") or 0)
+                bb = int(sc.get("bid_blind") or sc.get("amount") or 0)
+                b1_txt = f"{b1:,} €" if b1 > 0 else "SKIP"
+                b2_txt = f"{b2:,} €" if b2 > 0 else "SKIP"
+                tag = " [reserva]" if sc.get("is_backup") else ""
+                lines.append(
+                    f"  - {sc['nombre']} ({sc.get('position', '')}){tag}: "
+                    f"0 riv {b0:,} € | 1 riv {b1_txt} | 2+ riv {b2_txt} | ciegas {bb:,} €"
+                )
+        if summary.get("pre_close_outcomes_today"):
+            lines.append("\nDisparo Sniper 06:57 de hoy:")
+            for po in summary["pre_close_outcomes_today"]:
+                amt_po = int(po.get("executed_amount") or 0)
+                amt_s = f" → {amt_po:,} €" if amt_po > 0 else ""
+                riv_s = f" [{po.get('live_rivals_seen')} riv]" if po.get("live_rivals_seen") else ""
+                lines.append(f"  - {po.get('nombre')}: {po.get('status')}{amt_s}{riv_s} ({po.get('execution_detail', '')})")
         if plan.get("preventive_listings"):
             lst = ", ".join(f"{p['nombre']} ({int(p['asking_price']):,}€)" for p in plan["preventive_listings"])
             lines.append(f"\nEscaparate Top-{len(plan['preventive_listings'])} (+5% VM): {lst}")
@@ -382,8 +403,28 @@ class NotificationHub:
                     f"  🎯 Puja: <b>{esc(b['nombre'])}</b> ({b['position']}) → <code>{int(b['amount']):,} €</code> "
                     f"(+{b['delta_xp_xi']:.2f} xP, P_win {int(float(b.get('win_prob_est', 0))*100)}%)"
                 )
-        else:
+        elif not summary.get("staged_pre_close_bids"):
             out.append("  • Pujas: Ninguna supera umbral calidad/precio hoy.")
+
+        if summary.get("staged_pre_close_bids"):
+            out.append("\n🎯 <b>En la Recámara (disparo automático 06:57):</b>")
+            for sc in summary["staged_pre_close_bids"]:
+                b0 = int(sc.get("bid_0_rivals") or sc.get("amount") or 0)
+                b1 = int(sc.get("bid_1_rival") or 0)
+                bb = int(sc.get("bid_blind") or sc.get("amount") or 0)
+                b1_txt = f"{b1:,} €" if b1 > 0 else "SKIP"
+                tag = " <i>[reserva]</i>" if sc.get("is_backup") else ""
+                out.append(
+                    f"  • <b>{esc(str(sc['nombre']))}</b> ({esc(str(sc.get('position', '')))}){tag}: "
+                    f"0r <code>{b0:,} €</code> · 1r <code>{b1_txt}</code> · ciegas <code>{bb:,} €</code>"
+                )
+
+        if summary.get("pre_close_outcomes_today"):
+            out.append("\n⚡ <b>Sniper 06:57 de hoy:</b>")
+            for po in summary["pre_close_outcomes_today"]:
+                amt_po = int(po.get("executed_amount") or 0)
+                amt_s = f" → <code>{amt_po:,} €</code>" if amt_po > 0 else ""
+                out.append(f"  • <b>{esc(str(po.get('nombre', '')))}</b>: {esc(str(po.get('status', '')))}{amt_s}")
 
         if auto_sales:
             for s in auto_sales:
@@ -1059,8 +1100,82 @@ class NotificationHub:
             )
 
         bids_rows = "".join(_bid_row(b) for b in (plan.get("market_bids") or [])) or (
-            "<tr><td colspan='5' style='padding:10px 6px;color:#64748b;font-size:12.5px;'>Ninguna puja supera hoy el umbral rentabilidad/riesgo.</td></tr>"
+            "<tr><td colspan='5' style='padding:10px 6px;color:#64748b;font-size:12.5px;'>"
+            + (
+                "Pujas de mercado libre armadas en la Recámara para el cierre de las 06:57."
+                if summary.get("staged_pre_close_bids")
+                else "Ninguna puja supera hoy el umbral rentabilidad/riesgo."
+            )
+            + "</td></tr>"
         )
+
+        staged_chamber_html = ""
+        staged_list = summary.get("staged_pre_close_bids") or []
+        if staged_list:
+            def _staged_row(sc: Dict[str, Any]) -> str:
+                b0 = int(sc.get("bid_0_rivals") or sc.get("amount") or 0)
+                b1 = int(sc.get("bid_1_rival") or 0)
+                b2 = int(sc.get("bid_2plus_rivals") or 0)
+                bb = int(sc.get("bid_blind") or sc.get("amount") or 0)
+                bkp_pill = (
+                    " <span style='background:#fef3c7;color:#92400e;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;'>RESERVA</span>"
+                    if sc.get("is_backup")
+                    else ""
+                )
+                b1_txt = f"{b1:,} €" if b1 > 0 else "SKIP"
+                b2_txt = f"{b2:,} €" if b2 > 0 else "SKIP"
+                return (
+                    f"<tr>"
+                    f"<td style='padding:7px 6px;border-bottom:1px solid #f1f5f9;'><b>{esc(str(sc['nombre']))}</b> "
+                    f"<span style='color:#64748b;font-size:11px;'>({esc(str(sc.get('position', '')))})</span>{bkp_pill}</td>"
+                    f"<td align='right' style='padding:7px 6px;border-bottom:1px solid #f1f5f9;color:#059669;font-weight:700;'>{b0:,} €</td>"
+                    f"<td align='right' style='padding:7px 6px;border-bottom:1px solid #f1f5f9;color:#0f172a;'>{b1_txt}</td>"
+                    f"<td align='right' style='padding:7px 6px;border-bottom:1px solid #f1f5f9;color:#475569;'>{b2_txt}</td>"
+                    f"<td align='right' style='padding:7px 6px;border-bottom:1px solid #f1f5f9;color:#64748b;'>{bb:,} €</td>"
+                    f"</tr>"
+                )
+            staged_rows_html = "".join(_staged_row(sc) for sc in staged_list)
+            staged_chamber_html = f"""
+          <div style="font-size:12px;font-weight:800;color:#0f766e;text-transform:uppercase;letter-spacing:0.05em;margin:10px 0 6px 0;">
+            🎯 En la Recámara (disparo automático a las 06:57)
+          </div>
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="font-size:12px;margin-bottom:14px;">
+            <tr style="background:#f0fdfa;color:#115e59;text-align:left;">
+              <th style="padding:6px;font-size:11px;">Objetivo</th>
+              <th align="right" style="padding:6px;font-size:11px;">0 rivales</th>
+              <th align="right" style="padding:6px;font-size:11px;">1 rival</th>
+              <th align="right" style="padding:6px;font-size:11px;">2+ rivales</th>
+              <th align="right" style="padding:6px;font-size:11px;">A ciegas</th>
+            </tr>
+            {staged_rows_html}
+          </table>
+            """
+
+        pre_close_today_html = ""
+        po_list = summary.get("pre_close_outcomes_today") or []
+        if po_list:
+            def _po_row(po: Dict[str, Any]) -> str:
+                po_amt = int(po.get("executed_amount") or 0)
+                po_amt_txt = f"{po_amt:,} €" if po_amt > 0 else "—"
+                po_riv = f" ({esc(str(po.get('live_rivals_seen')))} riv)" if po.get("live_rivals_seen") else ""
+                return (
+                    f"<tr>"
+                    f"<td style='padding:6px;border-bottom:1px dashed #e2e8f0;'><b>{esc(str(po.get('nombre', '')))}</b></td>"
+                    f"<td style='padding:6px;border-bottom:1px dashed #e2e8f0;font-size:11.5px;color:#334155;'>"
+                    f"{esc(str(po.get('status', '')))}{po_riv}</td>"
+                    f"<td align='right' style='padding:6px;border-bottom:1px dashed #e2e8f0;font-weight:700;color:#0f172a;'>"
+                    f"{po_amt_txt}</td>"
+                    f"</tr>"
+                )
+            po_rows = "".join(_po_row(po) for po in po_list)
+            pre_close_today_html = f"""
+          <div style="font-size:12px;font-weight:800;color:#1d4ed8;text-transform:uppercase;letter-spacing:0.05em;margin:10px 0 6px 0;">
+            ⚡ Ejecutado hoy a las 06:57 (Sniper Pre-Cierre)
+          </div>
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="font-size:12px;margin-bottom:14px;">
+            {po_rows}
+          </table>
+            """
 
         listings_chips = "".join(
             f"<span style='display:inline-block;background:#f8fafc;border:1px solid #cbd5e1;color:#334155;"
@@ -1075,6 +1190,7 @@ class NotificationHub:
             📊 Operaciones y Mercado del Día
           </div>
           {ops_ledger_html}
+          {pre_close_today_html}
           <div style="font-size:12px;font-weight:800;color:#475569;text-transform:uppercase;letter-spacing:0.05em;margin:8px 0 6px 0;">🎯 Pujas Autónomas en Subasta</div>
           <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="font-size:12.5px;margin-bottom:14px;">
             <tr style="background:#f8fafc;color:#475569;text-align:left;">
@@ -1086,6 +1202,7 @@ class NotificationHub:
             </tr>
             {bids_rows}
           </table>
+          {staged_chamber_html}
           <div style="font-size:12px;font-weight:800;color:#475569;text-transform:uppercase;letter-spacing:0.05em;margin:6px 0 4px 0;">
             🏷️ Escaparate Preventivo Top-{len(plan.get('preventive_listings') or [])} (+5% VM · coste 0 €)
           </div>
@@ -1326,3 +1443,62 @@ class NotificationHub:
   </table>
 </body>
 </html>"""
+
+    def dispatch_pre_close_report(
+        self,
+        sniper_summary: Dict[str, Any],
+        channel_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Dispatches notifications for `PRE_MARKET_CLOSE` according to `PRE_CLOSE_NOTIFY_CHANNEL`:
+          - `SILENT_ON_OK` (default): completely silent when execution succeeded; alerts ONLY on errors!
+          - `TELEGRAM_IF_BIDS`: compact Telegram push when >= 1 bid placed or any error.
+          - `TELEGRAM_AND_EMAIL`: compact Telegram + concise Email flash when >= 1 bid placed or error.
+        """
+        policy = str(channel_override or StrategySettings.PRE_CLOSE_NOTIFY_CHANNEL or "SILENT_ON_OK").upper()
+        outcomes = list(sniper_summary.get("outcomes") or [])
+        executed = [o for o in outcomes if str(o.get("status") or "").upper() in ("EXECUTED", "DRY_RUN_SIMULATED")]
+        errors = [o for o in outcomes if str(o.get("status") or "").upper() == "ERROR"]
+        top_err = str(sniper_summary.get("error") or "").strip()
+        has_error = bool(errors or top_err)
+
+        if policy == "SILENT_ON_OK" and not has_error:
+            return {"sent": False, "policy": policy, "reason": "SILENT_ON_OK"}
+        if not executed and not has_error:
+            return {"sent": False, "policy": policy, "reason": "NO_BIDS_AND_NO_ERRORS"}
+
+        esc = html.escape
+        close_date = str(sniper_summary.get("close_date") or "")
+        dry_lbl = " [DRY_RUN]" if sniper_summary.get("dry_run") else ""
+        header = (
+            f"🚨 <b>[ERROR SNIPER 06:57{dry_lbl}]</b> Cierre <code>{esc(close_date)}</code>"
+            if has_error
+            else f"🎯 <b>Sniper Pre-Cierre 06:57{dry_lbl}</b> · <code>{esc(close_date)}</code>"
+        )
+        lines_tg = [header]
+        if top_err:
+            lines_tg.append(f"⚠️ Error: <code>{esc(top_err[:280])}</code>")
+        for o in outcomes:
+            st = str(o.get("status") or "")
+            amt = int(o.get("executed_amount") or 0)
+            amt_s = f" → <code>{amt:,} €</code>" if amt > 0 else ""
+            riv_s = f" [{esc(str(o.get('live_rivals_seen')))} riv]" if o.get("live_rivals_seen") else ""
+            lines_tg.append(f"  • <b>{esc(str(o.get('nombre', '')))}</b>: {esc(st)}{amt_s}{riv_s}")
+        tg_text = "\n".join(lines_tg)
+        plain_text = re.sub(r"<[^>]+>", "", tg_text)
+
+        res: Dict[str, Any] = {"policy": policy, "has_error": has_error}
+        if has_error or policy in ("TELEGRAM_IF_BIDS", "TELEGRAM_AND_EMAIL"):
+            res["telegram"] = self.send_telegram(tg_text, parse_mode="HTML")
+        if has_error or policy == "TELEGRAM_AND_EMAIL":
+            subj = (
+                f"⚠️ [ERROR SNIPER 06:57{dry_lbl}] Cierre {close_date}"
+                if has_error
+                else f"🎯 [Sniper 06:57{dry_lbl}] {len(executed)} puja(s) colocadas · {close_date}"
+            )
+            res["email"] = self.send_email(
+                subject=subj,
+                html_body=f"<div style='font-family:sans-serif;padding:16px;'>{tg_text.replace(chr(10), '<br/>')}</div>",
+                text_body=plain_text,
+            )
+        return res

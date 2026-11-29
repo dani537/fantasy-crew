@@ -1,0 +1,116 @@
+name: Pre-Market-Close Bid Sniper (06:57 Madrid)
+
+on:
+  # 1. Disparador externo exacto desde Cron-job.org (POST /dispatches)
+  #    Recomendado: 06:46 Europe/Madrid (y respaldo opcional 06:52 Europe/Madrid).
+  #    Se adapta automáticamente al cambio de hora verano/invierno (CET/CEST).
+  repository_dispatch:
+    types: [pre-market-close, run-pre-market-close]
+  # 2. Botón manual desde GitHub Actions (ideal para pruebas DRY_RUN)
+  workflow_dispatch:
+    inputs:
+      autopilot_mode:
+        description: 'Modo de ejecución (FULL_AUTO, SEMI_AUTO, DRY_RUN)'
+        type: choice
+        options:
+          - 'FULL_AUTO'
+          - 'SEMI_AUTO'
+          - 'DRY_RUN'
+        required: false
+        default: 'FULL_AUTO'
+      force:
+        description: 'Ignorar ventana horaria e idempotencia (solo para pruebas)'
+        type: boolean
+        required: false
+        default: false
+      skip_sleep:
+        description: 'Ejecutar sin esperar hasta until - lead_seconds (solo para pruebas)'
+        type: boolean
+        required: false
+        default: false
+      lead_seconds:
+        description: 'Segundos antes del cierre exacto 07:00:00 (defecto 180 = 06:57:00)'
+        required: false
+        default: '180'
+
+concurrency:
+  group: fantasy-champion-biwenger
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pre-market-close-sniper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: "."
+      EVENT_NAME: ${{ github.event_name }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_SERVICE_ACCOUNT_FILE: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_FILE }}
+      GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID || vars.GOOGLE_SHEET_ID || '1V3lDapPrpGgLGVl-rvNi3Ishy70dAo22UEn24toa4kk' }}
+      GOOGLE_SHEET_ID_MARKET: ${{ secrets.GOOGLE_SHEET_ID_MARKET || secrets.GOOGLE_SHEET_ID || '1V3lDapPrpGgLGVl-rvNi3Ishy70dAo22UEn24toa4kk' }}
+      BIWENGER_TOKEN: ${{ secrets.BIWENGER_TOKEN }}
+      BIWENGER_USERNAME: ${{ secrets.BIWENGER_USERNAME }}
+      BIWENGER_PASSWORD: ${{ secrets.BIWENGER_PASSWORD }}
+      BIWENGER_LEAGUE_ID: ${{ secrets.BIWENGER_LEAGUE_ID || vars.BIWENGER_LEAGUE_ID }}
+      BIWENGER_USER_ID: ${{ secrets.BIWENGER_USER_ID || vars.BIWENGER_USER_ID }}
+      ACTIVE_ARCHETYPE: ${{ vars.ACTIVE_ARCHETYPE || 'HYBRID_RANK_PREDATOR' }}
+      SCORE_TYPE: ${{ vars.SCORE_TYPE || secrets.SCORE_TYPE || '5' }}
+      LANGUAGE: ${{ vars.LANGUAGE || 'es' }}
+      GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS || secrets.GMAIL_ADRESS || vars.GMAIL_ADDRESS || vars.GMAIL_ADRESS }}
+      GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
+      NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO || vars.NOTIFY_EMAIL_TO || vars.GMAIL_ADDRESS || secrets.GMAIL_ADDRESS || vars.GMAIL_ADRESS || secrets.GMAIL_ADRESS }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID || vars.TELEGRAM_ALLOWED_CHAT_ID }}
+      AUTOPILOT_MODE: ${{ github.event.inputs.autopilot_mode || vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
+      LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'false' }}
+      PRE_CLOSE_LEAD_SECONDS: ${{ github.event.inputs.lead_seconds || vars.PRE_CLOSE_LEAD_SECONDS || '180' }}
+      PRE_CLOSE_NOTIFY_CHANNEL: ${{ vars.PRE_CLOSE_NOTIFY_CHANNEL || 'SILENT_ON_OK' }}
+      FORCE_RUN: ${{ github.event.inputs.force || 'false' }}
+      SKIP_SLEEP: ${{ github.event.inputs.skip_sleep || 'false' }}
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 🐍 Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: 📦 Install Dependencies
+        run: pip install -r requirements.txt
+
+      - name: ☁️ Hydrate Lightweight Memory & Pujas_Recamara (~2s)
+        run: |
+          if [ -n "$GOOGLE_SHEET_ID" ] && [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON" ]; then
+            python -u -m src.tools.data_extraction.sync_local --memory-only --no-api || true
+          fi
+
+      - name: 🛡️ Check Idempotency & Chamber Status
+        id: check_chamber
+        run: |
+          if [ "$FORCE_RUN" != "true" ] && [ "$AUTOPILOT_MODE" != "DRY_RUN" ]; then
+            STATUS=$(python -m src.tools.scheduler.pre_market_close --check-done | tail -n 1)
+            echo "Chamber status: $STATUS"
+            if [ "$STATUS" = "ALREADY_DONE" ] || [ "$STATUS" = "NO_ARMED_BIDS" ]; then
+              echo "skip_run=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: 🎯 Execute Pre-Market-Close Bid Sniper (06:57 Madrid)
+        if: steps.check_chamber.outputs.skip_run != 'true'
+        run: |
+          ARGS=(--mode "$AUTOPILOT_MODE" --lead-seconds "$PRE_CLOSE_LEAD_SECONDS" --notify)
+          if [ "$FORCE_RUN" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          if [ "$SKIP_SLEEP" = "true" ]; then
+            ARGS+=(--skip-sleep)
+          fi
+          python -u -m src.tools.scheduler.pre_market_close "${ARGS[@]}"

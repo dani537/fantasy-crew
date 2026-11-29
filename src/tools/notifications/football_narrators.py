@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 FLASH_TRIGGER_PHASES = frozenset({
+    "PRE_MARKET_CLOSE",
     "PRE_CLAUSE_LOCK",
     "PRE_KICKOFF_SOLVENCY",
     "FINAL_LINEUP_GUARD",
@@ -607,7 +608,17 @@ def build_chronicle_prompts(
         f"Solvent: {'Sí' if facts.get('is_solvent', True) else 'NO (alerta deute!)'}\n"
         f"- Once titular guardat per J{facts.get('target_jornada_num', '?')}: {facts.get('formation', '4-4-2')} ({facts.get('xi_names', 'Sin cambios')})\n"
         f"- Pujes llançades al mercat / Pujas realizadas: {facts.get('bids', 'Ninguna')}\n"
-        f"- Jugadors venuts / Jugadores vendidos: {facts.get('sales', 'Ninguna')}\n"
+        + (
+            f"- Pujes armades a la recambra (dispararan soles a les 06:57 abans del tancament, ENCARA NO enviades): {facts['staged_bids']}\n"
+            if facts.get("staged_bids")
+            else ""
+        )
+        + (
+            f"- Execució del franctirador d'avui a les 06:57 / Sniper pre-cierre de hoy 06:57: {facts['pre_close_outcomes']}\n"
+            if facts.get("pre_close_outcomes")
+            else ""
+        )
+        + f"- Jugadors venuts / Jugadores vendidos: {facts.get('sales', 'Ninguna')}\n"
         f"- Negociacions amb rivals (ofertes, contraofertes, neteja de pujes): {facts.get('rival_neg', 'Ninguna')}\n"
         f"- Clàusules executades o planificades / Clausulazos: {facts.get('clauses', 'Ninguno')}\n"
         f"- Blindatges de clàusula pròpia / Blindajes: {facts.get('shields', 'Ninguno')}\n"

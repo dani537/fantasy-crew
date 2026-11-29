@@ -113,6 +113,10 @@ class FastDeltaRefresh:
             "max_credit": 0,                # 25% of team_value (AZ Finance 'quarterTeam')
             "committed_bids_eur": 0,        # sum of outgoing active purchase bids
             "available_max_bid": 0,         # balance + max_credit - committed_bids_eur
+            "market_status_balance": None,  # direct balance reported by /api/v2/market status
+            "market_status_maximum_bid": None,  # direct maximumBid reported by /api/v2/market status
+            "market_close_ts": 0,           # earliest upcoming Computer market `until` Unix timestamp
+            "market_has_live_bid_signal": False,  # True if any sale item exposed a live bid-count key
             "market_sales": [],             # list of dicts ready for listings_df
             "manager_id_by_name": {},       # manager_name -> user_id
             "live_player_status": {},       # str(pid) -> {status, price, subida_24h, name, team, position, alt_positions}
@@ -281,8 +285,24 @@ class FastDeltaRefresh:
                     result["rate_limit_remaining"] = int(rem)
                 if r_mkt.status_code == 200:
                     m_data = r_mkt.json().get("data", {})
+                    m_status = m_data.get("status") if isinstance(m_data.get("status"), dict) else {}
+                    if m_status.get("balance") is not None:
+                        result["market_status_balance"] = float(m_status["balance"])
+                        if result.get("balance") is None:
+                            result["balance"] = float(m_status["balance"])
+                    if m_status.get("maximumBid") is not None:
+                        result["market_status_maximum_bid"] = int(float(m_status["maximumBid"]))
+
+                    own_comp_bid_pids = {
+                        int(ob.get("player_id", 0) or 0)
+                        for ob in (result.get("outgoing_bids") or [])
+                        if int(ob.get("to_id", 0) or 0) == 0 and int(ob.get("player_id", 0) or 0) > 0
+                    }
+
                     listed_mine: List[int] = []
                     sales_rows: List[Dict[str, Any]] = []
+                    comp_untils: List[int] = []
+                    any_live_bid_key = False
 
                     for sale in (m_data.get("sales") or []):
                         p_obj = sale.get("player") or {}
@@ -304,6 +324,18 @@ class FastDeltaRefresh:
                         if seller_uid == team_id or (team_name and seller_name == team_name):
                             listed_mine.append(pid)
 
+                        sale_date_ts = int(sale.get("date", 0) or 0)
+                        until_ts = int(sale.get("until", 0) or 0)
+                        if seller_uid == 0 and until_ts > now_unix:
+                            comp_untils.append(until_ts)
+
+                        raw_bids = self.extract_sale_bid_count(sale)
+                        if raw_bids is not None:
+                            any_live_bid_key = True
+                            rival_bids = max(0, int(raw_bids) - (1 if pid in own_comp_bid_pids else 0))
+                        else:
+                            rival_bids = None
+
                         p_live = result["live_player_status"].get(str(pid), {})
                         sales_rows.append({
                             "player_id": pid,
@@ -312,10 +344,16 @@ class FastDeltaRefresh:
                             "seller_user_id": seller_uid if seller_uid > 0 else None,
                             "precio_mercado_dia": p_live.get("price", int(sale.get("price", 0) or 0)),
                             "ask_price": int(sale.get("price", 0) or 0),
+                            "sale_date_ts": sale_date_ts,
+                            "until_ts": until_ts,
+                            "raw_bid_count": raw_bids,
+                            "live_rival_bids": rival_bids,
                         })
 
                     result["currently_listed_pids"] = sorted(set(listed_mine))
                     result["market_sales"] = sales_rows
+                    result["market_close_ts"] = min(comp_untils) if comp_untils else 0
+                    result["market_has_live_bid_signal"] = bool(any_live_bid_key)
 
                     owned_set_m = {int(k) for k in (result.get("owned_players_meta") or {}).keys() if str(k).isdigit()}
                     machine_best_by_pid: Dict[int, float] = {}
@@ -909,3 +947,92 @@ class FastDeltaRefresh:
                 )
 
         return df
+
+    @staticmethod
+    def extract_sale_bid_count(sale: Dict[str, Any]) -> Optional[int]:
+        """
+        Defensively extracts an explicit live bid count from a Biwenger `/api/v2/market` `sales[]` object.
+        Returns `None` when no live bid-count field is present (NEVER guesses 0 from a missing key!).
+        """
+        if not isinstance(sale, dict):
+            return None
+        for key in ("bids", "bidCount", "bidsCount", "offersCount", "offers", "bidders"):
+            if key not in sale or sale[key] is None:
+                continue
+            val = sale[key]
+            if isinstance(val, bool):
+                continue
+            if isinstance(val, (int, float)):
+                return max(0, int(val))
+            if isinstance(val, list):
+                return len(val)
+        if "hasBids" in sale and isinstance(sale["hasBids"], bool):
+            return 1 if sale["hasBids"] else 0
+        return None
+
+    def probe_market_bids_schema(self) -> Dict[str, Any]:
+        """
+        Read-only 1-call diagnostic against `GET /api/v2/market` to inspect exact JSON keys
+        on active sales (especially useful in the evening/pre-close to verify `marketShowBids`).
+        """
+        ident = resolve_active_user_identity()
+        auth = self._ensure_auth()
+        if not auth or not auth.session:
+            return {"ok": False, "error": "AUTH_FAILED"}
+        lid = int((auth.player_info.league_id if auth.player_info else 0) or ident.get("league_id") or 0)
+        uid = int((auth.player_info.team_id if auth.player_info else 0) or ident.get("team_id") or 0)
+        hdrs = {
+            "Authorization": f"Bearer {auth.token}",
+            "X-League": str(lid),
+            "X-User": str(uid),
+            "Accept": "application/json",
+        }
+        r = auth.session.get(f"{API_BASE}/market", headers=hdrs, timeout=12)
+        if r.status_code != 200:
+            return {"ok": False, "status_code": r.status_code, "body": r.text[:300]}
+        data = r.json().get("data", {})
+        sales = list(data.get("sales") or [])
+        keys_union: Set[str] = set()
+        extra_items: List[Dict[str, Any]] = []
+        base_keys = {"date", "until", "price", "player", "user"}
+        comp_untils: List[int] = []
+        for s in sales:
+            if not isinstance(s, dict):
+                continue
+            keys_union.update(s.keys())
+            if s.get("user") is None and s.get("until"):
+                comp_untils.append(int(s["until"]))
+            if set(s.keys()) - base_keys:
+                extra_items.append(s)
+        return {
+            "ok": True,
+            "top_keys": sorted(data.keys()),
+            "status": data.get("status"),
+            "total_sales": len(sales),
+            "sales_keys_union": sorted(keys_union),
+            "extra_keys": sorted(keys_union - base_keys),
+            "sales_with_extra_keys": extra_items[:10],
+            "earliest_computer_until_ts": min(comp_untils) if comp_untils else 0,
+            "earliest_computer_until_utc": (
+                datetime.datetime.fromtimestamp(min(comp_untils), datetime.timezone.utc).isoformat()
+                if comp_untils else None
+            ),
+        }
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="FastDeltaRefresh & Biwenger /market schema inspector")
+    parser.add_argument("--inspect-market", action="store_true", help="Read-only inspection of /api/v2/market JSON keys")
+    args = parser.parse_args()
+    refresher = FastDeltaRefresh()
+    if args.inspect_market:
+        info = refresher.probe_market_bids_schema()
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        res = refresher.fetch(max_cache_age_seconds=0)
+        print(
+            f"✅ Live={res['is_live']} | Balance={res['balance']} | MaxBid={res['available_max_bid']} | "
+            f"CloseTS={res['market_close_ts']} | LiveBidSignal={res['market_has_live_bid_signal']} | "
+            f"Elapsed={res['elapsed_sec']}s"
+        )

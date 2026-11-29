@@ -451,6 +451,38 @@ class _StrategySettingsMeta(type):
         except ValueError:
             return 40_000_000
 
+    @property
+    def DEFER_COMPUTER_BIDS_TO_PRE_CLOSE(cls) -> bool:
+        """When True, MORNING_FULL stages Computer ('Mercado') bids in Pujas_Recamara for the 06:57 sniper."""
+        return _get_config_var("DEFER_COMPUTER_BIDS_TO_PRE_CLOSE", "false").lower() in ("1", "true", "yes")
+
+    @property
+    def LIVE_BID_COUNT_ENABLED(cls) -> bool:
+        """Enable live rival bid-count ladder selection (0 / 1 / 2+ rivals) once API field is verified."""
+        return _get_config_var("LIVE_BID_COUNT_ENABLED", "false").lower() in ("1", "true", "yes")
+
+    @property
+    def PRE_CLOSE_LEAD_SECONDS(cls) -> int:
+        """Seconds before exact Biwenger market `until` close to fire the pre-close sniper (default: 180s = 06:57:00)."""
+        try:
+            return max(60, min(600, int(float(_get_config_var("PRE_CLOSE_LEAD_SECONDS", "180")))))
+        except ValueError:
+            return 180
+
+    @property
+    def PRE_CLOSE_NOTIFY_CHANNEL(cls) -> str:
+        """Notification policy for PRE_MARKET_CLOSE: SILENT_ON_OK (default), TELEGRAM_IF_BIDS, TELEGRAM_AND_EMAIL."""
+        ch = _get_config_var("PRE_CLOSE_NOTIFY_CHANNEL", "SILENT_ON_OK").upper()
+        return ch if ch in ("SILENT_ON_OK", "TELEGRAM_IF_BIDS", "TELEGRAM_AND_EMAIL") else "SILENT_ON_OK"
+
+    @property
+    def PRE_CLOSE_BACKUP_SLOTS(cls) -> int:
+        """Extra backup Computer targets armed in Pujas_Recamara in case top flips are skipped as contested."""
+        try:
+            return max(0, min(5, int(float(_get_config_var("PRE_CLOSE_BACKUP_SLOTS", "2")))))
+        except ValueError:
+            return 2
+
 
 class StrategySettings(metaclass=_StrategySettingsMeta):
     pass

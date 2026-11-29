@@ -610,6 +610,7 @@ class PortfolioOptimizer:
         recent_sold_ids: Optional[Set[int]] = None,
         causal_standings_ctx: Optional[Dict[str, Any]] = None,
         llm_overrides: Optional[Dict[str, Any]] = None,
+        compute_pre_close_ladders: bool = False,
     ) -> Dict[str, Any]:
         """
         Full daily autonomous decision cycle:
@@ -1242,25 +1243,28 @@ class PortfolioOptimizer:
         if self.credit_limit_ratio != self.rules.credit_limit_ratio:
             max_official_credit_bid = working_cash + self.credit_limit_ratio * rem_squad_value
 
+        k_slots = max(1, int(self.rules.market_max_user_sales))
+        non_core_values: List[float] = []
+        starter_wt = 0.48 if eff_days_to_kickoff == 2 else 0.55
+        if not final_sq.empty:
+            for pid, pr_raw in zip(final_sq["player_id"].tolist(), final_sq["precio"].tolist()):
+                pid_i = int(pid)
+                rl = role_by_pid.get(pid_i, "BENCH_PATCH")
+                if rl != "FRANCHISE_CORE" and pid_i not in untouchables:
+                    pr_f = safe_num(pr_raw, 0.0)
+                    w = 0.95 if rl in ("SPECULATIVE_FLIP", "BENCH_PATCH") else starter_wt
+                    non_core_values.append(pr_f * w)
+        non_core_values.sort(reverse=True)
+        computed_top_k_collateral = float(sum(non_core_values[:k_slots]))
+
         if not can_use_credit or eff_days_to_kickoff <= 1:
             # Overnight bids on d_ko <= 1 settle on kickoff morning (cash >= 0 required),
             # so avoid taking overnight net debt right before kickoff.
             safe_acquisition_budget = max(0.0, working_cash - eff_reserve_buf)
             top_k_liquid_collateral = 0.0
+            safe_debt_cap = 0.0
         else:
-            k_slots = max(1, int(self.rules.market_max_user_sales))
-            non_core_values: List[float] = []
-            starter_wt = 0.48 if eff_days_to_kickoff == 2 else 0.55
-            if not final_sq.empty:
-                for pid, pr_raw in zip(final_sq["player_id"].tolist(), final_sq["precio"].tolist()):
-                    pid_i = int(pid)
-                    rl = role_by_pid.get(pid_i, "BENCH_PATCH")
-                    if rl != "FRANCHISE_CORE" and pid_i not in untouchables:
-                        pr_f = safe_num(pr_raw, 0.0)
-                        w = 0.95 if rl in ("SPECULATIVE_FLIP", "BENCH_PATCH") else starter_wt
-                        non_core_values.append(pr_f * w)
-            non_core_values.sort(reverse=True)
-            top_k_liquid_collateral = float(sum(non_core_values[:k_slots]))
+            top_k_liquid_collateral = computed_top_k_collateral
             base_lev = 0.84 if eff_days_to_kickoff >= 3 else 0.56
             leverage_factor = float(np.clip(base_lev * eff_credit_aggr, 0.44, 0.96))
             safe_debt_cap = top_k_liquid_collateral * leverage_factor
@@ -1291,6 +1295,7 @@ class PortfolioOptimizer:
 
         # 3A. Evaluate Market Auction Candidates (`AuctionBidModel`)
         bid_candidates: List[Dict[str, Any]] = []
+        pre_close_backup_pool: List[Dict[str, Any]] = []
         prio_pos = {str(p).upper() for p in (posture_mods.extra.get("priority_positions") or [])}
         need_gk_emergency = (xi_floor_by_pos.get("GK", 0.0) <= 1.2)
         if hard_open_slots > 0 and safe_acquisition_budget >= 150_000 and market_listings_df is not None and not market_listings_df.empty:
@@ -1322,8 +1327,9 @@ class PortfolioOptimizer:
                 else (market_listings_df["vendedor_o_origen"].tolist() if "vendedor_o_origen" in market_listings_df.columns else ["Mercado"] * len(l_pids))
             )
             l_nom = market_listings_df["jugador"].tolist() if "jugador" in market_listings_df.columns else [""] * len(l_pids)
+            l_until = market_listings_df["until_ts"].tolist() if "until_ts" in market_listings_df.columns else [0] * len(l_pids)
 
-            for raw_pid, raw_lpr, raw_lask, raw_lsel, raw_lnom in zip(l_pids, l_pr, l_ask, l_sel, l_nom):
+            for raw_pid, raw_lpr, raw_lask, raw_lsel, raw_lnom, raw_luntil in zip(l_pids, l_pr, l_ask, l_sel, l_nom, l_until):
                 try:
                     pid = int(float(raw_pid))
                 except (ValueError, TypeError):
@@ -1342,6 +1348,7 @@ class PortfolioOptimizer:
                 ask = safe_num(raw_lask, vm)
                 subida = fast_m[2] if fast_m else 0.0
                 nombre_b = fast_m[0] if (fast_m and fast_m[0]) else str(raw_lnom or f"ID {pid}")
+                until_ts_i = int(safe_num(raw_luntil, 0.0))
 
                 seller = str(raw_lsel or "Mercado").strip()
                 if seller == my_manager_name:
@@ -1364,7 +1371,7 @@ class PortfolioOptimizer:
                     if not (subida >= 40_000 and efr_72h >= 80_000):
                         continue
 
-                bid_eval = self.auction_model.compute_optimal_bid(
+                bid_kwargs = dict(
                     player_id=pid,
                     market_price=vm,
                     asking_price=ask,
@@ -1387,8 +1394,45 @@ class PortfolioOptimizer:
                     overbid_cap_mult=eff_overbid_cap,
                     p_start_floor_delta=float(posture_mods.p_start_floor_delta),
                 )
+                bid_eval = self.auction_model.compute_optimal_bid(**bid_kwargs)
+
+                ladder: Optional[Dict[str, Any]] = None
+                if compute_pre_close_ladders and not is_rival:
+                    ladder = self.auction_model.compute_bid_ladder(**bid_kwargs)
 
                 if not bid_eval["should_bid"]:
+                    if ladder and ladder.get("bid_0_rivals", 0) > 0:
+                        b0 = int(ladder["bid_0_rivals"])
+                        if b0 <= max_official_credit_bid and b0 <= safe_acquisition_budget:
+                            ev0 = ladder["eval_0"]
+                            pre_close_backup_pool.append({
+                                "action_type": "MARKET_BID",
+                                "player_id": pid,
+                                "nombre": nombre_b,
+                                "position": best_ln,
+                                "seller": seller,
+                                "market_price": int(round(vm)),
+                                "ask_price": int(round(ask)),
+                                "until_ts": until_ts_i,
+                                "amount": b0,
+                                "intrinsic_value": int(round(float(ev0.get("intrinsic_value", vm)))),
+                                "efr_72h": int(round(efr_72h)),
+                                "xp_best": round(float(xp_info.get("xp_best", 0.0)), 2),
+                                "delta_xp_xi": round(delta_xp, 2),
+                                "expected_surplus": float(ev0["expected_surplus"]),
+                                "score_per_euro": float(ev0["expected_surplus"]) / max(b0, 250_000),
+                                "regime": ev0["regime"],
+                                "win_prob_est": ev0["win_prob_est"],
+                                "requires_human_approval": False,
+                                "bid_0_rivals": int(ladder["bid_0_rivals"]),
+                                "bid_1_rival": int(ladder["bid_1_rival"]),
+                                "bid_2plus_rivals": int(ladder["bid_2plus_rivals"]),
+                                "bid_blind": int(ladder["bid_blind"]),
+                                "win_prob_0": float(ladder["win_prob_0"]),
+                                "win_prob_1": float(ladder["win_prob_1"]),
+                                "win_prob_2plus": float(ladder["win_prob_2plus"]),
+                                "win_prob_blind": float(ladder["win_prob_blind"]),
+                            })
                     continue
                 b_amt = int(bid_eval["bid_amount"])
                 cl_val = fast_m[3] if (fast_m and len(fast_m) >= 4) else 0.0
@@ -1398,7 +1442,7 @@ class PortfolioOptimizer:
                 if b_amt > max_official_credit_bid or b_amt > safe_acquisition_budget:
                     continue
 
-                bid_candidates.append({
+                cand_item = {
                     "action_type": "MARKET_BID",
                     "player_id": pid,
                     "nombre": nombre_b,
@@ -1406,7 +1450,9 @@ class PortfolioOptimizer:
                     "seller": seller,
                     "market_price": int(round(vm)),
                     "ask_price": int(round(ask)),
+                    "until_ts": until_ts_i,
                     "amount": b_amt,
+                    "intrinsic_value": int(round(float(bid_eval.get("intrinsic_value", vm)))),
                     "efr_72h": int(round(efr_72h)),
                     "xp_best": round(float(xp_info.get("xp_best", 0.0)), 2),
                     "delta_xp_xi": round(delta_xp, 2),
@@ -1415,7 +1461,19 @@ class PortfolioOptimizer:
                     "regime": bid_eval["regime"],
                     "win_prob_est": bid_eval["win_prob_est"],
                     "requires_human_approval": False,
-                })
+                }
+                if ladder:
+                    cand_item.update({
+                        "bid_0_rivals": int(ladder["bid_0_rivals"]),
+                        "bid_1_rival": int(ladder["bid_1_rival"]),
+                        "bid_2plus_rivals": int(ladder["bid_2plus_rivals"]),
+                        "bid_blind": int(ladder["bid_blind"] or b_amt),
+                        "win_prob_0": float(ladder["win_prob_0"]),
+                        "win_prob_1": float(ladder["win_prob_1"]),
+                        "win_prob_2plus": float(ladder["win_prob_2plus"]),
+                        "win_prob_blind": float(ladder["win_prob_blind"]),
+                    })
+                bid_candidates.append(cand_item)
 
         # 3B. Evaluate Surgical Scarcity Clause Snipes (`clause_budget` computed before 3A)
         clause_targets = self.clause_sniper.scan_offensive_targets(
@@ -1562,6 +1620,116 @@ class PortfolioOptimizer:
             is_in_round_active=is_in_round_active,
         )
 
+        # Build staged pre-close bid chamber payload (primary Computer bids + backup cascade slots)
+        staged_pre_close_bids: List[Dict[str, Any]] = []
+        settlement_context: Dict[str, Any] = {}
+        if compute_pre_close_ladders:
+            comp_untils = [
+                int(b.get("until_ts") or 0)
+                for b in (bid_candidates + pre_close_backup_pool)
+                if b.get("seller") in ("Mercado", "Libre", "") and int(b.get("until_ts") or 0) > 0
+            ]
+            settle_ts_unix = min(comp_untils) if comp_untils else 0
+            if settle_ts_unix > 0:
+                settle_dt = pd.Timestamp(settle_ts_unix, unit="s", tz="UTC").tz_convert("Europe/Madrid").tz_localize(None)
+            else:
+                settle_dt = pd.Timestamp(f"{current_date} 07:00:00") + pd.Timedelta(days=1)
+
+            # Determine exact solvency regime AT settlement (e.g., Thu morning -> settles Fri 07:00 = kickoff day;
+            # Fri morning -> settles Sat 07:00 = AFTER Fri 21:00 kickoff, so J+1 credit applies!)
+            is_ko_at_settlement = False
+            days_settle_to_ko = max(0, eff_days_to_kickoff - 1)
+            if phase_ctx is not None and not phase_ctx.is_schedule_placeholder:
+                nxt_ko = phase_ctx.next_kickoff_ts
+                if settle_dt < nxt_ko:
+                    days_settle_to_ko = max(0, (nxt_ko.normalize() - settle_dt.normalize()).days)
+                    is_ko_at_settlement = (days_settle_to_ko == 0)
+                else:
+                    # Settlement occurs AFTER today's kickoff (e.g. Fri morning market settles Sat 07:00)
+                    days_settle_to_ko = 5
+                    is_ko_at_settlement = False
+            else:
+                is_ko_at_settlement = (not is_in_round_active and eff_days_to_kickoff == 1)
+
+            if is_ko_at_settlement or not (self.rules.credit_limit_ratio > 0 or self.rules.credit_fixed_eur > 0):
+                settle_safe_debt_cap = 0.0
+            else:
+                s_base_lev = 0.84 if days_settle_to_ko >= 2 else 0.56
+                s_lev = float(np.clip(s_base_lev * eff_credit_aggr, 0.44, 0.96))
+                settle_safe_debt_cap = float(computed_top_k_collateral * s_lev)
+
+            settlement_context = {
+                "close_date": settle_dt.strftime("%Y-%m-%d"),
+                "until_ts": int(settle_ts_unix),
+                "is_kickoff_day_at_settlement": bool(is_ko_at_settlement),
+                "days_settlement_to_kickoff": int(days_settle_to_ko),
+                "safe_debt_cap": int(round(settle_safe_debt_cap)),
+                "reserve_buf": int(round(eff_reserve_buf)),
+                "max_bids_allowed": int(max_bids_allowed),
+                "team_max_size": int(legal_cap),
+                "archetype": str(getattr(arch, "archetype_id", StrategySettings.ACTIVE_ARCHETYPE) if arch else StrategySettings.ACTIVE_ARCHETYPE),
+            }
+
+            clause_pids = {int(c["player_id"]) for c in selected_clauses}
+            primary_comp = [
+                b for b in selected_bids
+                if b.get("seller") in ("Mercado", "Libre", "")
+            ]
+            staged_pids: Set[int] = set()
+            for rank_i, b in enumerate(primary_comp, start=1):
+                bpid = int(b["player_id"])
+                staged_pids.add(bpid)
+                staged_pre_close_bids.append({
+                    **b,
+                    "priority_rank": rank_i,
+                    "is_backup": False,
+                    "context": {
+                        **settlement_context,
+                        "is_backup": False,
+                        "win_probs": {
+                            "0": b.get("win_prob_0", b.get("win_prob_est", 0.0)),
+                            "1": b.get("win_prob_1", 0.0),
+                            "2+": b.get("win_prob_2plus", 0.0),
+                            "blind": b.get("win_prob_blind", b.get("win_prob_est", 0.0)),
+                        },
+                    },
+                })
+
+            backup_limit = int(StrategySettings.PRE_CLOSE_BACKUP_SLOTS)
+            if backup_limit > 0:
+                extra_comp = [
+                    b for b in (bid_candidates + pre_close_backup_pool)
+                    if b.get("seller") in ("Mercado", "Libre", "")
+                    and int(b["player_id"]) not in staged_pids
+                    and int(b["player_id"]) not in clause_pids
+                    and (int(b.get("bid_0_rivals") or 0) > 0 or int(b.get("bid_blind") or 0) > 0)
+                ]
+                extra_comp.sort(key=_acq_tier_key, reverse=True)
+                added_backups = 0
+                for b in extra_comp:
+                    bpid = int(b["player_id"])
+                    if bpid in staged_pids:
+                        continue
+                    staged_pids.add(bpid)
+                    added_backups += 1
+                    staged_pre_close_bids.append({
+                        **b,
+                        "priority_rank": len(staged_pre_close_bids) + 1,
+                        "is_backup": True,
+                        "context": {
+                            **settlement_context,
+                            "is_backup": True,
+                            "win_probs": {
+                                "0": b.get("win_prob_0", b.get("win_prob_est", 0.0)),
+                                "1": b.get("win_prob_1", 0.0),
+                                "2+": b.get("win_prob_2plus", 0.0),
+                                "blind": b.get("win_prob_blind", b.get("win_prob_est", 0.0)),
+                            },
+                        },
+                    })
+                    if added_backups >= backup_limit:
+                        break
+
         return {
             "date": current_date,
             "is_kickoff_day": must_be_solvent,
@@ -1576,6 +1744,8 @@ class PortfolioOptimizer:
             "solvency_sales": solvency_sales,
             "all_sales": routine_sales + solvency_sales,
             "market_bids": selected_bids,
+            "staged_pre_close_bids": staged_pre_close_bids,
+            "settlement_context": settlement_context,
             "clause_snipes": selected_clauses,
             "defensive_shields": shields,
             "preventive_listings": preventive_listings,

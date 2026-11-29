@@ -34,6 +34,24 @@ class AuctionBidModel:
             "star_low_mom": {"p_contested": 0.30, "q50": 0.010, "q75": 0.038, "q90": 0.075},
             "star_high_mom": {"p_contested": 0.62, "q50": 0.038, "q75": 0.085, "q90": 0.135},
         }
+        # Conditional overbid quantiles by exact rival bidder count (fitted causally in fit_causal)
+        self.competition_quantiles: Dict[str, Dict[str, Dict[str, float]]] = {
+            "micro": {
+                "0_rivals": {"q50": 0.004, "q75": 0.015, "q90": 0.035},
+                "1_rival": {"q50": 0.060, "q75": 0.115, "q90": 0.190},
+                "2plus_rivals": {"q50": 0.160, "q75": 0.260, "q90": 0.350},
+            },
+            "mid": {
+                "0_rivals": {"q50": 0.004, "q75": 0.014, "q90": 0.032},
+                "1_rival": {"q50": 0.065, "q75": 0.120, "q90": 0.185},
+                "2plus_rivals": {"q50": 0.150, "q75": 0.240, "q90": 0.330},
+            },
+            "star": {
+                "0_rivals": {"q50": 0.005, "q75": 0.016, "q90": 0.035},
+                "1_rival": {"q50": 0.055, "q75": 0.105, "q90": 0.165},
+                "2plus_rivals": {"q50": 0.125, "q75": 0.205, "q90": 0.290},
+            },
+        }
         self.baseline_league_max_bid: float = 30_000_000.0
         self.n_fitted_auctions: int = 0
 
@@ -89,6 +107,23 @@ class AuctionBidModel:
                     "q90": round(w_emp * float(np.quantile(overbids, 0.88)) + (1 - w_emp) * prior["q90"], 4),
                 }
 
+            for comp_tag, comp_mask in [
+                ("0_rivals", sub["num_pujadores_subasta"] <= 1),
+                ("1_rival", sub["num_pujadores_subasta"] == 2),
+                ("2plus_rivals", sub["num_pujadores_subasta"] >= 3),
+            ]:
+                grp_c = sub[comp_mask]
+                if len(grp_c) < 4:
+                    continue
+                ov_c = np.clip(grp_c["sobrepuja_pct"].values, -0.02, 0.38)
+                pr_c = self.competition_quantiles[tier_name][comp_tag]
+                w_c = min(0.75, len(grp_c) / 25.0)
+                self.competition_quantiles[tier_name][comp_tag] = {
+                    "q50": round(w_c * float(np.quantile(ov_c, 0.50)) + (1 - w_c) * pr_c["q50"], 4),
+                    "q75": round(w_c * float(np.quantile(ov_c, 0.75)) + (1 - w_c) * pr_c["q75"], 4),
+                    "q90": round(w_c * float(np.quantile(ov_c, 0.88)) + (1 - w_c) * pr_c["q90"], 4),
+                }
+
         if df_managers_today is not None and not df_managers_today.empty and "max_puja_disponible" in df_managers_today.columns:
             mp = pd.to_numeric(df_managers_today["max_puja_disponible"], errors="coerce").dropna()
             if len(mp) > 0:
@@ -117,6 +152,8 @@ class AuctionBidModel:
         xp_horizon_rounds: float = 7.5,
         overbid_cap_mult: float = 1.0,
         p_start_floor_delta: float = 0.0,
+        live_rival_bids: Optional[int] = None,
+        is_pre_close_snipe: bool = False,
     ) -> Dict[str, Any]:
         """
         Computes the exact optimal bid in EUR, intrinsic valuation, and win probability.
@@ -217,7 +254,11 @@ class AuctionBidModel:
 
         # 3. Computer (`Mercado`) First-Price Sealed Auction
         bucket = self._classify_bucket(vm, subida_24h)
+        tier_name = bucket.split("_", 1)[0]
+        is_high_mom = bucket.endswith("high_mom")
         q = self.tier_quantiles[bucket]
+        has_live_rivals = (live_rival_bids is not None)
+        rivals_cnt = max(0, int(live_rival_bids)) if has_live_rivals else -1
 
         # Liquidity inflation factor when rivals are flush with cash
         liq_ratio = 1.0
@@ -236,12 +277,62 @@ class AuctionBidModel:
                     "regime": "SKIP_LOW_EDGE",
                     "win_prob_est": 0.0,
                 }
+            max_allowed = int(round(vm + float(efr_72h) * 0.65 * float(efr_weight) * float(overbid_cap_mult)))
+
+            if has_live_rivals and rivals_cnt == 0:
+                # 0 rivals minutes before close: bid surgical VM + jitter (zero wasted overpay!)
+                bid_amt = int(round(max(ask, vm) + jitter))
+                if bid_amt > max_allowed:
+                    return {
+                        "should_bid": False,
+                        "bid_amount": 0,
+                        "intrinsic_value": round(intrinsic_value),
+                        "expected_surplus": 0.0,
+                        "regime": "SKIP_THIN_MARGIN",
+                        "win_prob_est": 0.0,
+                    }
+                win_p = 0.86 if is_high_mom else 0.92
+                return {
+                    "should_bid": True,
+                    "bid_amount": bid_amt,
+                    "intrinsic_value": round(intrinsic_value),
+                    "expected_surplus": round((intrinsic_value - bid_amt) * win_p),
+                    "regime": "SPECULATIVE_FLIP",
+                    "win_prob_est": round(win_p, 3),
+                }
+
+            if has_live_rivals and rivals_cnt >= 1:
+                # Contested speculative flip: skip unless 72h EFR comfortably beats expected rival bid
+                comp_tag = "1_rival" if rivals_cnt == 1 else "2plus_rivals"
+                comp_q = self.competition_quantiles[tier_name][comp_tag]
+                needed_over = vm * max(0.015, comp_q["q50"] * liq_ratio)
+                bid_amt = int(round(max(ask + 5_000, vm + needed_over) + jitter))
+                if bid_amt > max_allowed or (intrinsic_value - bid_amt) < 35_000:
+                    return {
+                        "should_bid": False,
+                        "bid_amount": 0,
+                        "intrinsic_value": round(intrinsic_value),
+                        "expected_surplus": 0.0,
+                        "regime": "SKIP_CONTESTED_SPEC",
+                        "win_prob_est": 0.0,
+                    }
+                win_p = 0.52 if rivals_cnt == 1 else 0.42
+                return {
+                    "should_bid": True,
+                    "bid_amount": bid_amt,
+                    "intrinsic_value": round(intrinsic_value),
+                    "expected_surplus": round((intrinsic_value - bid_amt) * win_p),
+                    "regime": "SPECULATIVE_FLIP",
+                    "win_prob_est": round(win_p, 3),
+                }
+
             spec_premium = min(
                 vm * 0.015 * liq_ratio * float(spec_bid_aggression),
                 max(10_000.0, float(efr_72h) * 0.22 * float(spec_bid_aggression)),
             )
+            if is_pre_close_snipe:
+                spec_premium *= 0.85
             bid_amt = int(round(max(ask + 5_000, vm + spec_premium) + jitter))
-            max_allowed = int(round(vm + float(efr_72h) * 0.65 * float(efr_weight) * float(overbid_cap_mult)))
             if bid_amt > max_allowed:
                 return {
                     "should_bid": False,
@@ -251,7 +342,8 @@ class AuctionBidModel:
                     "regime": "SKIP_THIN_MARGIN",
                     "win_prob_est": 0.0,
                 }
-            win_p = 1.0 - q["p_contested"] * 0.72
+            eff_p_cont = q["p_contested"] * (0.88 if is_pre_close_snipe else 1.0)
+            win_p = 1.0 - eff_p_cont * 0.72
             return {
                 "should_bid": True,
                 "bid_amount": bid_amt,
@@ -291,11 +383,33 @@ class AuctionBidModel:
                 "win_prob_est": 0.0,
             }
 
-        # Piecewise smooth CDF of rival max bid from fitted quantiles
-        q50 = max(0.003, q["q50"] * liq_ratio)
-        q75 = max(q50 + 0.01, q["q75"] * liq_ratio)
-        q90 = max(q75 + 0.02, q["q90"] * liq_ratio)
-        p_uncontested = 1.0 - q["p_contested"]
+        # Piecewise smooth CDF of rival max bid conditioned on live rival count (or causal prior)
+        if has_live_rivals and rivals_cnt == 0:
+            # 0 rivals observed minutes before close: tiny residual last-minute snipe risk only
+            p_residual = 0.14 if is_high_mom else 0.08
+            p_uncontested = 1.0 - p_residual
+            comp_q = self.competition_quantiles[tier_name]["1_rival"]
+            q50 = max(0.004, comp_q["q50"] * liq_ratio * 0.60)
+            q75 = max(q50 + 0.01, comp_q["q75"] * liq_ratio * 0.65)
+            q90 = max(q75 + 0.02, comp_q["q90"] * liq_ratio * 0.70)
+            # Cap uncontested pre-close XI overpay tightly so we never burn cash against ghosts
+            max_bid_cap = min(max_bid_cap, vm * 1.025)
+            grid_lo = max(0.0, (ask - vm) / vm)
+        elif has_live_rivals and rivals_cnt >= 1:
+            p_uncontested = 0.0
+            comp_tag = "1_rival" if rivals_cnt == 1 else "2plus_rivals"
+            comp_q = self.competition_quantiles[tier_name][comp_tag]
+            q50 = max(0.008, comp_q["q50"] * liq_ratio)
+            q75 = max(q50 + 0.015, comp_q["q75"] * liq_ratio)
+            q90 = max(q75 + 0.025, comp_q["q90"] * liq_ratio)
+            grid_lo = max(0.002, (ask - vm) / vm)
+        else:
+            q50 = max(0.003, q["q50"] * liq_ratio)
+            q75 = max(q50 + 0.01, q["q75"] * liq_ratio)
+            q90 = max(q75 + 0.02, q["q90"] * liq_ratio)
+            eff_p_cont = q["p_contested"] * (0.88 if is_pre_close_snipe else 1.0)
+            p_uncontested = 1.0 - eff_p_cont
+            grid_lo = max(0.002, (ask - vm) / vm)
 
         def _win_prob(over_pct: float) -> float:
             if over_pct < 0:
@@ -310,7 +424,8 @@ class AuctionBidModel:
                 cdf_c = min(0.98, 0.90 + 0.08 * (1.0 - np.exp(-(over_pct - q90) / 0.05)))
             return float(p_uncontested + (1.0 - p_uncontested) * cdf_c)
 
-        grid_pcts = np.linspace(max(0.002, (ask - vm) / vm), (max_bid_cap - vm) / vm, 25)
+        grid_hi = max(grid_lo, (max_bid_cap - vm) / vm)
+        grid_pcts = np.linspace(grid_lo, grid_hi, 25)
         best_ev = -1.0
         best_b = ask + jitter
         best_wp = 0.5
@@ -333,4 +448,30 @@ class AuctionBidModel:
             "expected_surplus": round(max(0.0, best_ev)),
             "regime": "CORE_XI_UPGRADE",
             "win_prob_est": round(best_wp, 3),
+        }
+
+    def compute_bid_ladder(self, **kwargs) -> Dict[str, Any]:
+        """
+        Pre-computes the complete conditional bid ladder (`0_rivals`, `1_rival`, `2plus_rivals`, `blind`)
+        for staging a Computer ('Mercado') player in `Pujas_Recamara`.
+        """
+        base_kw = {k: v for k, v in kwargs.items() if k not in ("live_rival_bids", "is_pre_close_snipe")}
+        ev_0 = self.compute_optimal_bid(**base_kw, live_rival_bids=0, is_pre_close_snipe=True)
+        ev_1 = self.compute_optimal_bid(**base_kw, live_rival_bids=1, is_pre_close_snipe=True)
+        ev_2p = self.compute_optimal_bid(**base_kw, live_rival_bids=2, is_pre_close_snipe=True)
+        ev_blind = self.compute_optimal_bid(**base_kw, live_rival_bids=None, is_pre_close_snipe=True)
+        return {
+            "should_stage": bool(ev_blind["should_bid"] or ev_0["should_bid"]),
+            "bid_0_rivals": int(ev_0["bid_amount"]) if ev_0["should_bid"] else 0,
+            "bid_1_rival": int(ev_1["bid_amount"]) if ev_1["should_bid"] else 0,
+            "bid_2plus_rivals": int(ev_2p["bid_amount"]) if ev_2p["should_bid"] else 0,
+            "bid_blind": int(ev_blind["bid_amount"]) if ev_blind["should_bid"] else 0,
+            "win_prob_0": float(ev_0.get("win_prob_est", 0.0)),
+            "win_prob_1": float(ev_1.get("win_prob_est", 0.0)),
+            "win_prob_2plus": float(ev_2p.get("win_prob_est", 0.0)),
+            "win_prob_blind": float(ev_blind.get("win_prob_est", 0.0)),
+            "eval_0": ev_0,
+            "eval_1": ev_1,
+            "eval_2plus": ev_2p,
+            "eval_blind": ev_blind,
         }

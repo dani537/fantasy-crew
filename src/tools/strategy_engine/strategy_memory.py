@@ -129,6 +129,15 @@ AGENT_BEHAVIOR_CHANGELOG: List[Dict[str, str]] = [
         "comportamiento_y_motivo": "Filtra listados rivales inflados (>1.22x VM) en starter_churn_guard, corrige la escasez multiposición (evaluando por línea principal + prima de polivalencia y espera continua de subasta), eleva el umbral NPV de titulares sanos (5.5% / 220k€), congela ventas rutinarias NPV de titulares durante IN_ROUND_ACTIVE o con caja ociosa >=2.5M€ a pérdidas, topa sobrepujas a rivales planos al 12%, y promueve HYBRID_RANK_PREDATOR como arquetipo por defecto (+26.4 pts media 6 seeds, -43% robos de cláusula).",
         "impacto_esperado": "Elimina ventas precipitadas de titulares en plena jornada (caso Ángel Pérez), prioriza puntos de XI y blindaje de estrellas frente al hiper-trading especulativo.",
     },
+    {
+        "version_id": "2026-11-29_v3_11_pre_close_chamber",
+        "fecha": "2026-11-29",
+        "commit_hash": "v3.11",
+        "arquitectura_y_modo": "HYBRID_RANK_PREDATOR | FULL_AUTO",
+        "hito": "Recámara de Pujas (Pujas_Recamara) y Sniper Pre-Cierre 06:57 con escalera condicional",
+        "comportamiento_y_motivo": "MORNING_FULL decide los objetivos del Mercado y arma su escalera condicional (0 / 1 / 2+ rivales + fallback ciego) en Pujas_Recamara; un gatillo ultraligero (<5s) ejecuta las pujas ~3 min antes del cierre exacto (until - 180s) validando pujas rivales vivas, lesiones CDN y saldo real.",
+        "impacto_esperado": "Elimina efecto llamada de 22h ante rivales, evita bloquear crédito diurno, filtra lesiones sobrevenidas y reduce sobrepujas sin rival.",
+    },
 ]
 
 
@@ -293,11 +302,40 @@ class StrategyMemoryLedger:
                     impacto_esperado TEXT
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS Pujas_Recamara (
+                    stage_id TEXT PRIMARY KEY,
+                    created_at TEXT,
+                    close_date TEXT,
+                    until_ts INTEGER,
+                    priority_rank INTEGER,
+                    player_id INTEGER,
+                    nombre TEXT,
+                    position TEXT,
+                    regime TEXT,
+                    market_price INTEGER,
+                    ask_price INTEGER,
+                    intrinsic_value INTEGER,
+                    xp_best REAL,
+                    delta_xp_xi REAL,
+                    efr_72h INTEGER,
+                    bid_0_rivals INTEGER,
+                    bid_1_rival INTEGER,
+                    bid_2plus_rivals INTEGER,
+                    bid_blind INTEGER,
+                    status TEXT,
+                    live_rivals_seen TEXT,
+                    executed_amount INTEGER DEFAULT 0,
+                    execution_detail TEXT,
+                    context_json TEXT
+                )
+            """)
             # Repair legacy tables whose PRIMARY KEY was dropped by pandas to_sql(if_exists="replace")
             for tbl_name, pk_col in (
                 ("Tesis_Activos", "player_id"),
                 ("Memoria_Estrategica", "entry_id"),
                 ("Decisiones_Pendientes", "decision_id"),
+                ("Pujas_Recamara", "stage_id"),
                 ("Eventos_Jornada", "event_key"),
                 ("Bitacora_Agente", "log_id"),
                 ("Historial_Cambios_Agente", "version_id"),
@@ -1454,3 +1492,253 @@ class StrategyMemoryLedger:
 
         n_logged = self.record_agent_activity_batch(entries, sync_to_sheets=sync_to_sheets)
         return {"changelog_inserted": changelog_new, "audit_rows_upserted": n_logged}
+
+    # ------------------------------------------------------------------ #
+    # 7. Staged Pre-Close Bid Chamber (`Pujas_Recamara`)
+    # ------------------------------------------------------------------ #
+    def stage_pre_close_bids(
+        self,
+        cartridges: List[Dict[str, Any]],
+        close_date: str,
+        sync_to_sheets: Optional[bool] = None,
+    ) -> int:
+        """
+        Arms Computer ('Mercado') bid targets with their conditional 0/1/2+/blind ladder
+        for the next `PRE_MARKET_CLOSE` execution (~06:57 Madrid).
+
+        Idempotent & safe on same-day re-runs:
+        - Preserves any cartridge the user explicitly marked as CANCELAR / CANCELLED_BY_USER.
+        - Replaces previously ARMED rows for `close_date` that are no longer in `cartridges`.
+        - Expires any stale ARMED rows whose `close_date < close_date`.
+        """
+        clean_close = str(close_date or "").strip()[:10]
+        if not clean_close:
+            clean_close = (_now_local() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+        now_s = _now_local().strftime("%Y-%m-%d %H:%M:%S")
+        conn = self._connect()
+        staged_count = 0
+        try:
+            # 1. Expire old ARMED rows from earlier close dates
+            conn.execute(
+                """
+                UPDATE Pujas_Recamara
+                SET status = 'EXPIRED',
+                    execution_detail = COALESCE(NULLIF(execution_detail, ''), 'Cierre pasado sin ejecutar')
+                WHERE UPPER(TRIM(status)) = 'ARMED' AND close_date < ?
+                """,
+                (clean_close,),
+            )
+
+            # 2. Preserve user vetoes on this close_date
+            vetoed_rows = conn.execute(
+                """
+                SELECT stage_id FROM Pujas_Recamara
+                WHERE close_date = ?
+                  AND UPPER(TRIM(status)) IN ('CANCELAR', 'CANCEL', 'CANCELLED_BY_USER', 'RECHAZAR', 'NO', 'SKIP')
+                """,
+                (clean_close,),
+            ).fetchall()
+            vetoed_ids = {str(r[0]) for r in vetoed_rows}
+
+            # 3. Remove previous ARMED rows for this close_date (replaced by fresh morning plan)
+            conn.execute(
+                "DELETE FROM Pujas_Recamara WHERE close_date = ? AND UPPER(TRIM(status)) = 'ARMED'",
+                (clean_close,),
+            )
+
+            for idx, c in enumerate(cartridges or [], start=1):
+                pid = int(c.get("player_id") or 0)
+                if pid <= 0:
+                    continue
+                stage_id = str(c.get("stage_id") or f"{clean_close}_{pid}")
+                if stage_id in vetoed_ids:
+                    continue
+                ctx_obj = c.get("context") if isinstance(c.get("context"), dict) else {}
+                ctx_json = json.dumps(ctx_obj, ensure_ascii=False, default=str)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO Pujas_Recamara (
+                        stage_id, created_at, close_date, until_ts, priority_rank,
+                        player_id, nombre, position, regime,
+                        market_price, ask_price, intrinsic_value,
+                        xp_best, delta_xp_xi, efr_72h,
+                        bid_0_rivals, bid_1_rival, bid_2plus_rivals, bid_blind,
+                        status, live_rivals_seen, executed_amount, execution_detail, context_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        stage_id,
+                        now_s,
+                        clean_close,
+                        int(c.get("until_ts") or 0),
+                        int(c.get("priority_rank") or idx),
+                        pid,
+                        str(c.get("nombre") or f"ID {pid}"),
+                        str(c.get("position") or ""),
+                        str(c.get("regime") or ""),
+                        int(round(float(c.get("market_price") or 0))),
+                        int(round(float(c.get("ask_price") or 0))),
+                        int(round(float(c.get("intrinsic_value") or 0))),
+                        round(float(c.get("xp_best") or 0.0), 2),
+                        round(float(c.get("delta_xp_xi") or 0.0), 2),
+                        int(round(float(c.get("efr_72h") or 0))),
+                        int(round(float(c.get("bid_0_rivals") or 0))),
+                        int(round(float(c.get("bid_1_rival") or 0))),
+                        int(round(float(c.get("bid_2plus_rivals") or 0))),
+                        int(round(float(c.get("bid_blind") or 0))),
+                        "ARMED",
+                        "",
+                        0,
+                        "",
+                        ctx_json,
+                    ),
+                )
+                staged_count += 1
+            conn.commit()
+        finally:
+            self._close_if_disk(conn)
+
+        should_sync = self.sync_sheets if sync_to_sheets is None else bool(sync_to_sheets)
+        if should_sync:
+            self._sync_table_to_sheets("Pujas_Recamara", "close_date DESC, priority_rank ASC", limit=200)
+        return staged_count
+
+    def get_armed_pre_close_bids(
+        self,
+        close_date: Optional[str] = None,
+        now_unix: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Returns ARMED cartridges ordered by `priority_rank ASC`.
+        Automatically reconciles any manual Sheets edits (`CANCELAR`/`RECHAZAR`/`NO` -> `CANCELLED_BY_USER`)
+        and expires past cartridges whose `until_ts < now_unix - 120`.
+        """
+        conn = self._connect()
+        changed = False
+        try:
+            cur = conn.execute(
+                """
+                UPDATE Pujas_Recamara
+                SET status = 'CANCELLED_BY_USER',
+                    execution_detail = 'Cancelado manualmente en Google Sheets'
+                WHERE UPPER(TRIM(status)) IN ('CANCELAR', 'CANCEL', 'RECHAZAR', 'REJECT', 'NO', 'SKIP')
+                """
+            )
+            if (cur.rowcount or 0) > 0:
+                changed = True
+
+            if now_unix is not None and int(now_unix) > 0:
+                cur_exp = conn.execute(
+                    """
+                    UPDATE Pujas_Recamara
+                    SET status = 'EXPIRED',
+                        execution_detail = 'Ventana de cierre expirada'
+                    WHERE UPPER(TRIM(status)) = 'ARMED'
+                      AND until_ts > 0 AND until_ts < ?
+                    """,
+                    (int(now_unix) - 120,),
+                )
+                if (cur_exp.rowcount or 0) > 0:
+                    changed = True
+
+            if changed:
+                conn.commit()
+
+            if close_date:
+                df = pd.read_sql_query(
+                    """
+                    SELECT * FROM Pujas_Recamara
+                    WHERE UPPER(TRIM(status)) = 'ARMED' AND close_date = ?
+                    ORDER BY priority_rank ASC
+                    """,
+                    conn,
+                    params=(str(close_date)[:10],),
+                )
+            else:
+                df = pd.read_sql_query(
+                    """
+                    SELECT * FROM Pujas_Recamara
+                    WHERE UPPER(TRIM(status)) = 'ARMED'
+                    ORDER BY close_date ASC, priority_rank ASC
+                    """,
+                    conn,
+                )
+            rows = df.to_dict("records") if not df.empty else []
+        except Exception:
+            rows = []
+        finally:
+            self._close_if_disk(conn)
+
+        if changed and self.sync_sheets:
+            self._sync_table_to_sheets("Pujas_Recamara", "close_date DESC, priority_rank ASC", limit=200)
+
+        for r in rows:
+            try:
+                r["context"] = json.loads(r.get("context_json") or "{}") if isinstance(r.get("context_json"), str) else {}
+            except Exception:
+                r["context"] = {}
+        return rows
+
+    def get_staged_bids_for_close_date(self, close_date: str) -> List[Dict[str, Any]]:
+        """Returns ALL rows (ARMED + resolved outcomes) for a given `close_date` (e.g., today's 06:57 results)."""
+        conn = self._connect()
+        try:
+            df = pd.read_sql_query(
+                "SELECT * FROM Pujas_Recamara WHERE close_date = ? ORDER BY priority_rank ASC",
+                conn,
+                params=(str(close_date)[:10],),
+            )
+            rows = df.to_dict("records") if not df.empty else []
+        except Exception:
+            rows = []
+        finally:
+            self._close_if_disk(conn)
+        for r in rows:
+            try:
+                r["context"] = json.loads(r.get("context_json") or "{}") if isinstance(r.get("context_json"), str) else {}
+            except Exception:
+                r["context"] = {}
+        return rows
+
+    def update_staged_bids_batch(
+        self,
+        updates: List[Dict[str, Any]],
+        sync_to_sheets: Optional[bool] = None,
+    ) -> int:
+        """Batch-updates staged bid outcomes after `PRE_MARKET_CLOSE` with a single Sheets sync."""
+        if not updates:
+            return 0
+        conn = self._connect()
+        updated = 0
+        try:
+            for u in updates:
+                sid = str(u.get("stage_id") or "").strip()
+                if not sid:
+                    continue
+                cur = conn.execute(
+                    """
+                    UPDATE Pujas_Recamara
+                    SET status = ?,
+                        live_rivals_seen = ?,
+                        executed_amount = ?,
+                        execution_detail = ?
+                    WHERE stage_id = ?
+                    """,
+                    (
+                        str(u.get("status") or "EXECUTED"),
+                        str(u.get("live_rivals_seen") or ""),
+                        int(round(float(u.get("executed_amount") or 0))),
+                        str(u.get("execution_detail") or "")[:300],
+                        sid,
+                    ),
+                )
+                updated += int(cur.rowcount or 0)
+            conn.commit()
+        finally:
+            self._close_if_disk(conn)
+
+        should_sync = self.sync_sheets if sync_to_sheets is None else bool(sync_to_sheets)
+        if should_sync and updated > 0:
+            self._sync_table_to_sheets("Pujas_Recamara", "close_date DESC, priority_rank ASC", limit=200)
+        return updated
