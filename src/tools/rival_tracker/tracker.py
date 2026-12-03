@@ -154,9 +154,13 @@ class BiwengerSheetsTracker:
         print(f"🔗 Spreadsheet: {self.spreadsheet.title}")
         print("=" * 65)
 
-        # 1. Login to Biwenger
+        # 1. Login to Biwenger (always prioritize Bearer Token to avoid /auth/login 429 rate limits!)
         print("\n🔑 Authenticating with Biwenger API...")
-        auth = BiwengerAuth(email=Credentials.BIWENGER_USERNAME, password=Credentials.BIWENGER_PASSWORD)
+        auth = BiwengerAuth(
+            email=Credentials.BIWENGER_USERNAME,
+            password=Credentials.BIWENGER_PASSWORD,
+            token=Credentials.BIWENGER_TOKEN,
+        )
         auth.run()
         user_real_balance = getattr(auth.player_info, 'balance', None) if auth.player_info else None
         current_user_id = _clean_id(getattr(auth.player_info, 'team_id', None)) if auth.player_info else None
@@ -776,22 +780,36 @@ class BiwengerSheetsTracker:
                     pos_raw = p.get('PLAYER_POSITION') or p.get('position') or ''
                     pos_name = pos_map.get(pos_raw, str(pos_raw))
                     status_raw = str(p.get('PLAYER_STATUS') or p.get('fitness') or 'ok')
-                    if status_raw.lower() in ('ok', 'fit'):
+                    st_l = status_raw.lower()
+                    if st_l in ('ok', 'fit'):
                         status_str = "🟢 Apto"
-                    elif any(w in status_raw.lower() for w in ('injur', 'lesion', 'baja')):
+                    elif any(w in st_l for w in ('injur', 'lesion', 'baja')):
                         status_str = "🔴 Lesionado"
+                    elif any(w in st_l for w in ('sanction', 'suspend', 'sancion', 'roja')):
+                        status_str = "🔴 Sancionado"
                     else:
                         status_str = "🟡 Duda"
 
-                    titular_raw = str(p.get('COMUNIATE_STATUS') or p.get('comuniate_status') or '—')
+                    tit_num = p.get('COMUNIATE_STARTER')
+                    if pd.notnull(tit_num) and str(tit_num).strip() != "":
+                        try:
+                            tv = float(str(tit_num).replace("%", "").replace(",", ".").strip())
+                            tv_pct = int(round(tv * 100)) if 0.0 <= tv <= 1.0 else int(round(tv))
+                            titular_raw = f"{tv_pct}%"
+                        except Exception:
+                            titular_raw = str(tit_num)
+                    else:
+                        titular_raw = str(p.get('COMUNIATE_STATUS') or p.get('comuniate_status') or '—')
                     
                     price = int(p.get('PLAYER_PRICE') or p.get('price') or 0)
                     inc = int(p.get('PLAYER_PRICE_INCREMENT') or p.get('price_increment') or 0)
                     pts = int(p.get('PLAYER_POINTS') or p.get('points') or 0)
                     offer = p.get('MARKET_OFFER_AMOUNT')
                     offer_str = f"{int(offer):,} €".replace(",", ".") if pd.notnull(offer) and float(offer) > 0 else "—"
-                    clause = p.get('PLAYER_CLAUSE') or p.get('clause')
-                    clause_str = f"{int(clause):,} €".replace(",", ".") if pd.notnull(clause) and float(clause) > 0 else "—"
+                    clause = p.get('BIWPLAYER_CLAUSE')
+                    if pd.isna(clause) or not clause:
+                        clause = p.get('PLAYER_CLAUSE') or p.get('clause')
+                    clause_str = f"{int(float(clause)):,} €".replace(",", ".") if pd.notnull(clause) and float(clause) > 0 else "—"
 
                     squad_rows.append([
                         str(p.get('PLAYER_NAME') or p.get('name') or ''),
@@ -883,7 +901,8 @@ class BiwengerSheetsTracker:
                     team_str = str(info.get(p_team_col, ''))
                     price_val = int(s.get('price') or info.get(p_price_col, 0) or 0)
                     inc_val = int(info.get(p_inc_col, 0) or 0)
-                    seller = str(s.get('seller') or 'Mercado')
+                    raw_seller = s.get('user_name') or s.get('seller') or s.get('seller_name') or 'Mercado'
+                    seller = str(raw_seller).strip() if pd.notnull(raw_seller) and str(raw_seller).strip() else 'Mercado'
                     until_val = str(s.get('until') or '')
 
                     market_rows.append([

@@ -70,8 +70,17 @@ class FastDeltaRefresh:
                 if age <= max_cache_age_seconds:
                     with open(LIVE_DELTA_CACHE_PATH, "r", encoding="utf-8") as f:
                         cached = json.load(f)
-                    cached["from_cache"] = True
-                    return cached
+                    com_ok = (
+                        refresh_comuniate_jornada is None
+                        or int(refresh_comuniate_jornada) <= 0
+                        or (
+                            int(cached.get("comuniate_refreshed_jornada") or 0) == int(refresh_comuniate_jornada)
+                            and bool(cached.get("comuniate_refreshed_records"))
+                        )
+                    )
+                    if com_ok:
+                        cached["from_cache"] = True
+                        return cached
             except Exception:
                 pass
 
@@ -504,6 +513,11 @@ class FastDeltaRefresh:
                                 "podium_points": podium_pts_st,
                                 "leader_name": str(ranked_st[0].get("name") or ""),
                                 "leader_team_value": float(ranked_st[0].get("teamValue") or 0),
+                                "top_rival_managers": [
+                                    str(r.get("name") or "")
+                                    for r in ranked_st[:3]
+                                    if str(r.get("name") or "") and str(r.get("name") or "") != team_name
+                                ],
                             }
                     os.makedirs("./data/raw", exist_ok=True)
                     with open("./data/raw/live_league_settings.json", "w", encoding="utf-8") as fl:
@@ -534,16 +548,29 @@ class FastDeltaRefresh:
                 standings_rows=[],
             )
 
-        # Optional Comuniate probable-XI refresh
-        if refresh_comuniate_jornada is not None and refresh_comuniate_jornada > 0:
+        # Optional Comuniate probable-XI refresh (used by FINAL_LINEUP_GUARD right before kickoff)
+        if refresh_comuniate_jornada is not None and int(refresh_comuniate_jornada) > 0:
             try:
                 from src.tools.data_extraction.external_data import ComuniateData
+                from src.tools.data_extraction.warehouse import BiwengerWarehouse
+                jn_req = int(refresh_comuniate_jornada)
                 com = ComuniateData()
-                df_c = com.get_all_probable_lineups()
+                df_c = com.extract_all_lineups(id_jornada=jn_req)
                 if df_c is not None and not df_c.empty:
+                    df_c["id_jornada"] = jn_req
                     result["comuniate_refreshed_rows"] = len(df_c)
-            except Exception:
-                pass
+                    result["comuniate_refreshed_jornada"] = jn_req
+                    result["comuniate_refreshed_records"] = df_c.to_dict("records")
+                    try:
+                        BiwengerWarehouse().upsert_table(
+                            "Comuniate_Historico",
+                            df_c,
+                            pk_cols=["id_jornada", "equipo", "nombre"],
+                        )
+                    except Exception as e_whc:
+                        print(f"⚠️ FastDeltaRefresh Comuniate upsert warning: {e_whc}")
+            except Exception as e_com:
+                print(f"⚠️ FastDeltaRefresh Comuniate refresh warning: {e_com}")
 
         # Calculate team value, max credit, and available max bid using LeagueRulesEngine
         from src.tools.strategy_engine.league_rules import LeagueRulesEngine

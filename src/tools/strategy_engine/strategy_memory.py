@@ -36,7 +36,15 @@ from src.utils.instructions import get_instructions_for_recipient
 DIRECTIVES_JSON_PATH = "./data/autopilot/user_directives.json"
 NARRATOR_HISTORY_ENTRY_ID = "DAILY_NARRATOR_HISTORY"
 RIVAL_COOLDOWN_ENTRY_ID = "RIVAL_BID_COOLDOWNS"
-INTERNAL_MEMORY_ENTRY_IDS = ("STRATEGIC_SUPERVISOR_STATE", NARRATOR_HISTORY_ENTRY_ID, RIVAL_COOLDOWN_ENTRY_ID)
+USER_DIRECTIVES_ENTRY_ID = "USER_DIRECTIVES_STATE"
+TELEGRAM_OFFSET_ENTRY_ID = "TELEGRAM_OFFSET_STATE"
+INTERNAL_MEMORY_ENTRY_IDS = (
+    "STRATEGIC_SUPERVISOR_STATE",
+    NARRATOR_HISTORY_ENTRY_ID,
+    RIVAL_COOLDOWN_ENTRY_ID,
+    USER_DIRECTIVES_ENTRY_ID,
+    TELEGRAM_OFFSET_ENTRY_ID,
+)
 
 # Generic architectural & behavioral changelog (zero personal IDs; explains why agent decisions shifted across the season)
 AGENT_BEHAVIOR_CHANGELOG: List[Dict[str, str]] = [
@@ -356,7 +364,7 @@ class StrategyMemoryLedger:
     # 1. Directives & User Instructions (Sheets + Telegram JSON)
     # ------------------------------------------------------------------ #
     def _load_local_directives_dict(self) -> Dict[str, Any]:
-        default_d = {
+        default_d: Dict[str, Any] = {
             "untouchables": [],       # names or IDs
             "transferables": [],      # explicit removal from untouchables / allow sale
             "force_sell": [],
@@ -364,15 +372,45 @@ class StrategyMemoryLedger:
             "priority_targets": [],
             "notes": [],
         }
-        if self.in_memory_only or not os.path.exists(self.directives_path):
+        if self.in_memory_only:
             return default_d
+
+        # 1. Load cloud-persisted directives from `Memoria_Estrategica` (survives ephemeral GitHub Actions runners!)
+        cloud_d: Dict[str, Any] = {}
         try:
-            with open(self.directives_path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                default_d.update(loaded)
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT notas_estrategicas FROM Memoria_Estrategica WHERE entry_id=?",
+                    (USER_DIRECTIVES_ENTRY_ID,),
+                ).fetchone()
+                if row and row[0]:
+                    parsed = json.loads(str(row[0]))
+                    if isinstance(parsed, dict):
+                        cloud_d = parsed
+            finally:
+                self._close_if_disk(conn)
         except Exception:
-            pass
+            cloud_d = {}
+
+        if cloud_d:
+            for k in default_d:
+                if isinstance(cloud_d.get(k), list):
+                    default_d[k] = list(cloud_d[k])
+            return default_d
+
+        # 2. Legacy local JSON fallback (only when cloud state has not been initialized yet)
+        if os.path.exists(self.directives_path):
+            try:
+                with open(self.directives_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    for k in default_d:
+                        vals = loaded.get(k)
+                        if isinstance(vals, list):
+                            default_d[k] = list(vals)
+            except Exception:
+                pass
         return default_d
 
     def _save_local_directives_dict(self, data: Dict[str, Any]) -> None:
@@ -381,6 +419,91 @@ class StrategyMemoryLedger:
         os.makedirs(os.path.dirname(self.directives_path) or ".", exist_ok=True)
         with open(self.directives_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+
+        # Persist to SQLite + Google Sheets (`Memoria_Estrategica`) so CI ephemeral runners never lose directives!
+        now_s = _now_local().strftime("%Y-%m-%d %H:%M:%S")
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO Memoria_Estrategica
+                (entry_id, ts, jornada_objetivo, fase, regimen_mercado, plan_deuda_colateral,
+                 objetivos_prioritarios, notas_estrategicas, origen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    USER_DIRECTIVES_ENTRY_ID,
+                    now_s,
+                    0,
+                    "USER_DIRECTIVES",
+                    f"untouch={len(data.get('untouchables', []))},sell={len(data.get('force_sell', []))}",
+                    f"veto={len(data.get('blacklist_buy', []))}",
+                    ", ".join(data.get("priority_targets", [])[-5:]),
+                    json.dumps(data, ensure_ascii=False),
+                    "USER_DIRECTIVES",
+                ),
+            )
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            self._close_if_disk(conn)
+        self._sync_strategic_memory_to_sheets()
+
+    def get_telegram_offset(self) -> int:
+        """Reads last acknowledged Telegram update_id offset from persistent `Memoria_Estrategica`."""
+        if self.in_memory_only:
+            return 0
+        try:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT notas_estrategicas FROM Memoria_Estrategica WHERE entry_id=?",
+                    (TELEGRAM_OFFSET_ENTRY_ID,),
+                ).fetchone()
+                if row and row[0]:
+                    parsed = json.loads(str(row[0]))
+                    if isinstance(parsed, dict):
+                        return int(parsed.get("offset", 0) or 0)
+            finally:
+                self._close_if_disk(conn)
+        except Exception:
+            return 0
+        return 0
+
+    def save_telegram_offset(self, offset: int) -> None:
+        """Persists Telegram update_id offset to SQLite + Google Sheets (`Memoria_Estrategica`)."""
+        if self.in_memory_only:
+            return
+        off_i = int(offset or 0)
+        now_s = _now_local().strftime("%Y-%m-%d %H:%M:%S")
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO Memoria_Estrategica
+                (entry_id, ts, jornada_objetivo, fase, regimen_mercado, plan_deuda_colateral,
+                 objetivos_prioritarios, notas_estrategicas, origen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    TELEGRAM_OFFSET_ENTRY_ID,
+                    now_s,
+                    0,
+                    "TELEGRAM_OFFSET",
+                    str(off_i),
+                    "",
+                    "",
+                    json.dumps({"offset": off_i, "updated_at": now_s}, ensure_ascii=False),
+                    "TELEGRAM",
+                ),
+            )
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            self._close_if_disk(conn)
+        self._sync_strategic_memory_to_sheets()
 
     def add_user_directive(self, kind: str, target_text: str, source: str = "TELEGRAM") -> str:
         """

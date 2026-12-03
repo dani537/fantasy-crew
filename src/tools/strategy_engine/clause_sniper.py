@@ -221,13 +221,13 @@ class ClauseSniper:
                 and xi_floor >= 2.2
                 and clause_ratio > 1.50
             )
-            # Also block >1.68x clause overpays on sub-6.5M stagnant mid-tier starters lacking irreplaceable scarcity
+            # Also block >1.65x clause overpays on sub-6.5M replaceable mid-tier starters unless 12d appreciation covers >=92% of clause
             mid_tier_overpay_block = (
                 price < 6_500_000.0
-                and xp_healthy < 5.2
-                and efr_72h < 105_000.0
+                and xp_healthy < 5.5
                 and scarcity_tier != "IRREPLACEABLE_FREE"
-                and clause_ratio > 1.68
+                and clause_ratio > 1.65
+                and proj_12d_price < clause * 0.92
             )
             overpay_blocked = abundant_overpay_block or gk_overpay_block or mid_tier_overpay_block
 

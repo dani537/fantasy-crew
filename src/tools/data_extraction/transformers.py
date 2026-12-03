@@ -284,9 +284,19 @@ def consolidate_player_data(data):
     if not data['league_players'].empty:
         df_players_total = df_players_total.merge(data['league_players'], left_on="PLAYER_ID", right_on="BIWPLAYER_ID", how="left")
         
-    # 4. Ofertas de Mercado
+    # 4. Ofertas de Mercado (solo ofertas activas en estado 'waiting' ordenadas por mayor importe)
     if not data['market_offers'].empty:
-        df_players_total = df_players_total.merge(data['market_offers'], left_on="PLAYER_ID", right_on="MARKET_OFFER_REQUESTED_PLAYER_ID", how="left")
+        df_off = data['market_offers'].copy()
+        if 'MARKET_OFFER_STATUS' in df_off.columns:
+            df_off = df_off[df_off['MARKET_OFFER_STATUS'].astype(str).str.lower() == 'waiting']
+        if 'MARKET_OFFER_TYPE' in df_off.columns:
+            # Exclude our own outgoing bids if present; keep incoming market/rival offers for our players
+            df_off = df_off[df_off['MARKET_OFFER_TYPE'].astype(str).str.lower().isin(['sale', 'purchase', 'offer', ''])]
+        if not df_off.empty:
+            if 'MARKET_OFFER_AMOUNT' in df_off.columns:
+                df_off = df_off.sort_values('MARKET_OFFER_AMOUNT', ascending=False)
+            df_off = df_off.drop_duplicates(subset=['MARKET_OFFER_REQUESTED_PLAYER_ID'], keep='first')
+            df_players_total = df_players_total.merge(df_off, left_on="PLAYER_ID", right_on="MARKET_OFFER_REQUESTED_PLAYER_ID", how="left")
         
     # 5. Ventas de Mercado
     if not data['market_sales'].empty:

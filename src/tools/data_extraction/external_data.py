@@ -102,8 +102,8 @@ class ComuniateData:
                     m_j = re.search(r'(\d+)', r_name)
                     if m_j:
                         next_j_num = int(m_j.group(1))
-                        if next_j_num > self.id_jornada:
-                            print(f"⏭️ Jornada {self.id_jornada} ya en curso/finalizada; apuntando a la próxima Jornada {next_j_num}.")
+                        if next_j_num != self.id_jornada:
+                            print(f"⏭️ Jornada detectada ({self.id_jornada}) difiere de la próxima jornada Biwenger ({next_j_num}); apuntando a Jornada {next_j_num}.")
                             self.id_jornada = next_j_num
             except Exception:
                 pass
@@ -264,10 +264,10 @@ class ComuniateData:
         Returns:
             pd.DataFrame: DataFrame consolidado.
         """
-        jornada = id_jornada or self.id_jornada
-        if not self.teams_map:
+        if not self.teams_map or (id_jornada is None and not self.id_jornada):
             print("📢 Cargando datos de la liga antes de la extracción masiva...")
             self.load_league_data()
+        jornada = id_jornada or self.id_jornada
             
         all_players = []
         teams_to_process = list(self.teams_map.items())

@@ -139,16 +139,51 @@ class DynamicRoundDispatcher:
         phase = self.rules.resolve_round_phase(view.df_calendar, now_ts=now_ts)
         jn = phase.target_jornada_num
 
-        # Detect newly settled round (`POST_ROUND_SETTLEMENT`) from local warehouse
+        # Detect newly settled round (`POST_ROUND_SETTLEMENT`) by settlement timestamp (NOT max(j_nums)!)
+        # so an early-settled advanced round (e.g. Supercopa J23) NEVER blocks J15..J22 settlements.
         settled_jn = 0
         try:
             import sqlite3
             with sqlite3.connect(self.db_path) as conn:
-                df_pr = pd.read_sql("SELECT DISTINCT Jornada FROM Primas_Jornadas", conn)
+                cols_pr = {r[1] for r in conn.execute("PRAGMA table_info(Primas_Jornadas)").fetchall()}
+                if "Jornada" in cols_pr:
+                    if "Fecha" in cols_pr:
+                        df_pr = pd.read_sql("SELECT Jornada, MAX(Fecha) AS max_fecha FROM Primas_Jornadas GROUP BY Jornada", conn)
+                    else:
+                        df_pr = pd.read_sql("SELECT DISTINCT Jornada, '' AS max_fecha FROM Primas_Jornadas", conn)
+                else:
+                    df_pr = pd.DataFrame()
             if not df_pr.empty:
-                j_nums = [int("".join(c for c in str(v) if c.isdigit())) for v in df_pr["Jornada"] if any(c.isdigit() for c in str(v))]
-                if j_nums:
-                    settled_jn = max(j_nums)
+                ref_now = (
+                    pd.Timestamp(now_ts).tz_convert("Europe/Madrid").tz_localize(None)
+                    if (now_ts is not None and pd.Timestamp(now_ts).tzinfo is not None)
+                    else (pd.Timestamp(now_ts) if now_ts is not None else pd.Timestamp.now(tz="Europe/Madrid").tz_localize(None))
+                )
+                recent_unfired: List[tuple] = []
+                fallback_unfired: List[int] = []
+                for _, pr_row in df_pr.iterrows():
+                    raw_j = str(pr_row.get("Jornada") or "")
+                    m_j = re.search(r"(\d+)", raw_j)
+                    if not m_j:
+                        continue
+                    j_i = int(m_j.group(1))
+                    if j_i <= 0 or self.memory.has_round_event_fired(f"J{j_i}_POST_ROUND_SETTLEMENT"):
+                        continue
+                    f_raw = str(pr_row.get("max_fecha") or "").strip()
+                    f_ts = pd.to_datetime(f_raw, errors="coerce") if f_raw else pd.NaT
+                    if pd.notna(f_ts):
+                        if f_ts.tzinfo is not None:
+                            f_ts = f_ts.tz_convert("Europe/Madrid").tz_localize(None)
+                        age_days = (ref_now - f_ts).total_seconds() / 86400.0
+                        if -0.5 <= age_days <= 3.5:
+                            recent_unfired.append((f_ts, j_i))
+                    else:
+                        fallback_unfired.append(j_i)
+                if recent_unfired:
+                    recent_unfired.sort(key=lambda x: x[0], reverse=True)
+                    settled_jn = int(recent_unfired[0][1])
+                elif fallback_unfired:
+                    settled_jn = max(fallback_unfired)
         except Exception:
             settled_jn = 0
 

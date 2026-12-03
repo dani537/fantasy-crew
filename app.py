@@ -7,6 +7,7 @@ market intelligence, and tactical decision support.
 
 import os
 import sys
+import json
 import datetime
 import numpy as np
 import pandas as pd
@@ -216,6 +217,16 @@ def load_master_players():
 
     if not df_sq.empty and "Jugador" in df_sq.columns:
         for idx, r in df_sq.iterrows():
+            raw_tit = r.get("Prevision_Titular") or r.get("Titularidad") or "—"
+            tit_s = str(raw_tit).strip()
+            tit_prob = 0.5
+            if tit_s.endswith("%"):
+                try:
+                    tit_prob = float(tit_s[:-1].replace(",", ".")) / 100.0
+                except Exception:
+                    tit_prob = 0.5
+            elif "titular" in tit_s.lower():
+                tit_prob = 1.0
             rows.append({
                 "PLAYER_ID": idx + 10000,
                 "PLAYER_NAME": r.get("Jugador", ""),
@@ -223,9 +234,9 @@ def load_master_players():
                 "TEAM_NAME": r.get("Equipo", ""),
                 "PLAYER_PRICE": _parse_c(r.get("Precio", 0)),
                 "PLAYER_PRICE_INCREMENT": _parse_c(r.get("Subida_24h", 0)),
-                "PLAYER_STATUS": r.get("Estado", "Apto"),
-                "COMUNIATE_STATUS": r.get("Titularidad", "Titular"),
-                "COMUNIATE_STARTER": 1.0 if "titular" in str(r.get("Titularidad", "")).lower() else 0.5,
+                "PLAYER_STATUS": r.get("Estado_Fisico") or r.get("Estado") or "Apto",
+                "COMUNIATE_STATUS": tit_s,
+                "COMUNIATE_STARTER": tit_prob,
                 "PLAYER_POINTS": int(pd.to_numeric(r.get("Puntos", 0), errors="coerce") or 0),
                 "MARKET_OFFER_AMOUNT": _parse_c(r.get("Oferta_Mercado", 0)) if str(r.get("Oferta_Mercado", "—")) not in ("—", "-", "") else None,
                 "BIWPLAYER_CLAUSE": _parse_c(r.get("Clausula", 0)),

@@ -22,7 +22,7 @@ from src.tools.data_extraction.transformers import (
 # Config
 from src.config import Credentials
 
-def extract_and_save_data():
+def extract_and_save_data(sync_sheets_tracker: bool = True):
     """
     Simulates the data extraction process.
     Authenticates with Biwenger and fetches all required data, saving it to CSVs.
@@ -139,13 +139,14 @@ def extract_and_save_data():
         df_news.to_csv('./data/news.csv', index=False)
 
         # Step 6: Market Tracker & Rivals Financials (Google Sheets + CSV)
-        print_step(6, "Syncing Market Tracker (Google Sheets) & Estimating Rivals Balances")
-        try:
-            from src.tools.rival_tracker import BiwengerSheetsTracker
-            tracker = BiwengerSheetsTracker()
-            tracker.sync(full=True)
-        except Exception as e:
-            print(f"⚠️ Warning: Google Sheets Tracker sync skipped: {e}")
+        if sync_sheets_tracker:
+            print_step(6, "Syncing Market Tracker (Google Sheets) & Estimating Rivals Balances")
+            try:
+                from src.tools.rival_tracker import BiwengerSheetsTracker
+                tracker = BiwengerSheetsTracker()
+                tracker.sync(full=True)
+            except Exception as e:
+                print(f"⚠️ Warning: Google Sheets Tracker sync skipped: {e}")
         
         print("✅ Data extraction pipeline completed successfully.")
 
@@ -366,7 +367,7 @@ def orchestrate_pipeline(extract: bool = True) -> pd.DataFrame:
         pd.DataFrame: The final master dataframe ready for analysis.
     """
     if extract:
-        extract_and_save_data()
+        extract_and_save_data(sync_sheets_tracker=False)
     
     # 1. Load Data
     data = import_data()
@@ -385,50 +386,64 @@ def orchestrate_pipeline(extract: bool = True) -> pd.DataFrame:
     if df_players_total is not None and not df_players_total.empty:
         df_master = feature_engineering(df_players_total)
 
-        # 5b. Quantitative AI Predictive Model (v4)
+        # 5b. Quantitative AI Predictive Model (v4) — skippable in CI when dedicated Step 4 runs after daily_market_tracker
         df_pred = pd.DataFrame()
-        try:
-            print_step("T5b", "Running Biwenger Quantitative Predictive Engine v4")
-            from src.tools.market_prediction import BiwengerMarketPredictorV4
-            predictor = BiwengerMarketPredictorV4()
-            predictor.load_and_prepare_data()
-            predictor.train_and_validate()
-            df_pred = predictor.predict_latest()
-
-            # Export dedicated prediction files
-            os.makedirs("./data/predictions", exist_ok=True)
-            df_pred.to_csv('./data/predictions/predicciones_mercado_hoy.csv', index=False, encoding='utf-8-sig')
-            df_pred.to_csv('./data/predictions/predicciones_mercado_v4.csv', index=False, encoding='utf-8-sig')
-            df_pred.to_csv('./data/predictions/predicciones_mercado_v3.csv', index=False, encoding='utf-8-sig')
-            predictor.export_excel(df_pred, './data/predictions/estudio_predictivo_mercado.xlsx')
-            predictor.export_excel(df_pred, './data/predictions/estudio_predictivo_mercado_v4.xlsx')
-            predictor.export_excel(df_pred, './data/predictions/estudio_predictivo_mercado_v3.xlsx')
+        skip_runner_ml = os.getenv("SKIP_RUNNER_ML", "").strip().lower() in ("1", "true", "yes")
+        if skip_runner_ml:
+            print("ℹ️ SKIP_RUNNER_ML activo: el modelo predictivo v4 se ejecutará tras la captura diaria del mercado.")
+        else:
             try:
-                predictor.sync_to_google_sheets()
-            except Exception as e_gs:
-                print(f"⚠️ Warning syncing Predicciones_IA to Google Sheets: {e_gs}")
+                print_step("T5b", "Running Biwenger Quantitative Predictive Engine v4")
+                from src.tools.market_prediction import BiwengerMarketPredictorV4
+                predictor = BiwengerMarketPredictorV4()
+                predictor.load_and_prepare_data()
+                predictor.train_and_validate()
+                df_pred = predictor.predict_latest()
 
-            # Enrich df_master with predictive signals and valuations
-            pred_cols_to_merge = [
-                "player_id", "pred_subida_24h", "pred_pct_24h", "precio_est_24h",
-                "pred_subida_48h_cum", "pred_roi_48h_pct", "precio_est_48h",
-                "pred_subida_72h_cum", "pred_roi_72h_pct", "precio_est_72h",
-                "efr_72h_eur", "regimen_72h_desc", "prob_explosion_pct", "prob_desplome_pct",
-                "prob_techo_pct", "prob_suelo_pct", "ien", "dias_optimos_retencion", "accion_recomendada"
-            ]
-            pred_subset = df_pred[[c for c in pred_cols_to_merge if c in df_pred.columns]].drop_duplicates(subset=["player_id"]).copy()
+                # Export dedicated prediction files
+                os.makedirs("./data/predictions", exist_ok=True)
+                df_pred.to_csv('./data/predictions/predicciones_mercado_hoy.csv', index=False, encoding='utf-8-sig')
+                df_pred.to_csv('./data/predictions/predicciones_mercado_v4.csv', index=False, encoding='utf-8-sig')
+                df_pred.to_csv('./data/predictions/predicciones_mercado_v3.csv', index=False, encoding='utf-8-sig')
+                predictor.export_excel(df_pred, './data/predictions/estudio_predictivo_mercado.xlsx')
+                predictor.export_excel(df_pred, './data/predictions/estudio_predictivo_mercado_v4.xlsx')
+                predictor.export_excel(df_pred, './data/predictions/estudio_predictivo_mercado_v3.xlsx')
+                try:
+                    predictor.sync_to_google_sheets()
+                except Exception as e_gs:
+                    print(f"⚠️ Warning syncing Predicciones_IA to Google Sheets: {e_gs}")
 
-            df_master["_pid"] = pd.to_numeric(df_master["PLAYER_ID"], errors="coerce")
-            pred_subset["_pid"] = pd.to_numeric(pred_subset["player_id"], errors="coerce")
+                # Enrich df_master with predictive signals and valuations
+                pred_cols_to_merge = [
+                    "player_id", "pred_subida_24h", "pred_pct_24h", "precio_est_24h",
+                    "pred_subida_48h_cum", "pred_roi_48h_pct", "precio_est_48h",
+                    "pred_subida_72h_cum", "pred_roi_72h_pct", "precio_est_72h",
+                    "efr_72h_eur", "regimen_72h_desc", "prob_explosion_pct", "prob_desplome_pct",
+                    "prob_techo_pct", "prob_suelo_pct", "ien", "dias_optimos_retencion", "accion_recomendada"
+                ]
+                pred_subset = df_pred[[c for c in pred_cols_to_merge if c in df_pred.columns]].drop_duplicates(subset=["player_id"]).copy()
 
-            df_master = pd.merge(df_master, pred_subset.drop(columns=["player_id"]), on="_pid", how="left")
-            df_master.drop(columns=["_pid"], inplace=True)
-            print_step("T5c", f"Enriched df_master with {len(pred_subset.columns)-1} predictive features")
-        except Exception as e:
-            print(f"⚠️ Warning: Could not run predictive engine: {e}")
+                df_master["_pid"] = pd.to_numeric(df_master["PLAYER_ID"], errors="coerce")
+                pred_subset["_pid"] = pd.to_numeric(pred_subset["player_id"], errors="coerce")
+
+                df_master = pd.merge(df_master, pred_subset.drop(columns=["player_id"]), on="_pid", how="left")
+                df_master.drop(columns=["_pid"], inplace=True)
+                print_step("T5c", f"Enriched df_master with {len(pred_subset.columns)-1} predictive features")
+            except Exception as e:
+                print(f"⚠️ Warning: Could not run predictive engine: {e}")
 
         print_step("T6", "Saving Master DataFrames (players_transformed.csv & _master.xlsx)")
         df_master.to_csv('./data/players_transformed.csv', index=False)
+
+        # Single consolidated Google Sheets Tracker sync (with full movements + enriched df_master!)
+        # Running once here avoids duplicate Biwenger logins and ensures rival_financials.csv is fresh for _master.xlsx.
+        try:
+            print_step(7, "Syncing Market Tracker, Balances & Enriched Squad Sheets (Single Consolidated Sync)")
+            from src.tools.rival_tracker import BiwengerSheetsTracker
+            tracker = BiwengerSheetsTracker()
+            tracker.sync(full=True, df_players_enriched=df_master)
+        except Exception as e:
+            print(f"⚠️ Warning: Google Sheets Tracker sync skipped: {e}")
 
         # Multi-sheet Excel workbook (_master.xlsx)
         with pd.ExcelWriter('./data/_master.xlsx', engine='openpyxl') as writer:
@@ -454,9 +469,7 @@ def orchestrate_pipeline(extract: bool = True) -> pd.DataFrame:
             df_master.to_excel(writer, sheet_name="players_transformed", index=False)
 
             # Sheet 4: rival_financials
-            df_rival = data.get('rival_financials', pd.DataFrame())
-            if df_rival.empty and os.path.exists('./data/rival_financials.csv'):
-                df_rival = pd.read_csv('./data/rival_financials.csv')
+            df_rival = pd.read_csv('./data/rival_financials.csv') if os.path.exists('./data/rival_financials.csv') else data.get('rival_financials', pd.DataFrame())
             if not df_rival.empty:
                 df_rival.to_excel(writer, sheet_name="rival_financials", index=False)
             else:
@@ -477,15 +490,6 @@ def orchestrate_pipeline(extract: bool = True) -> pd.DataFrame:
 
         # Apply executive formatting
         format_master_excel('./data/_master.xlsx')
-
-        # 7. Re-sync operational sheets (Mi_Plantilla, Mercado_Fichajes) with enriched df_master
-        try:
-            print_step(7, "Syncing Enriched Squad & Operational Sheets to Google Sheets")
-            from src.tools.rival_tracker import BiwengerSheetsTracker
-            tracker = BiwengerSheetsTracker()
-            tracker.sync(full=False, df_players_enriched=df_master)
-        except Exception as e:
-            print(f"⚠️ Warning: Enriched dashboard sheets sync skipped: {e}")
 
         return df_master
     

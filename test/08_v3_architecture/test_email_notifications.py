@@ -780,6 +780,33 @@ class TestEmailNotificationsAndVisuals(unittest.TestCase):
             m_tg.assert_called_once()
             m_em.assert_called_once()
 
+    def test_plain_text_and_telegram_render_pending_bonus_and_sniper_missed_without_crash(self):
+        """Regression test for Phase 2 #1: _build_plain_text and _build_telegram_html must both handle pending_round_bonus & sniper_missed_bids."""
+        summary = _sample_cycle_summary()
+        summary["pending_round_bonus"] = {
+            "jornada_num": 14,
+            "conservative_bonus_eur": 2_148_000,
+            "status_label": "J14 finalizada (31 pts, 90% conserv.)",
+        }
+        summary["sniper_missed_bids"] = [
+            {"nombre": "Marc Casadó", "player_id": 32629, "bid_blind": 2_660_197},
+            {"nombre": "Audero", "player_id": 43282, "bid_blind": 1_598_748},
+        ]
+        plain = NotificationHub._build_plain_text(
+            summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING"
+        )
+        tg = NotificationHub._build_telegram_html(
+            summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING"
+        )
+        html_out = NotificationHub._build_email_html(
+            summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING", inline_cids=set()
+        )
+        for rendered in (plain, tg, html_out):
+            self.assertIn("2,148,000 €", rendered)
+            self.assertIn("Marc Casadó", rendered)
+        self.assertIn("ALERTA CRÍTICA", plain)
+        self.assertIn("ALERTA CRÍTICA SNIPER 06:57", tg)
+
 
 if __name__ == "__main__":
     unittest.main()

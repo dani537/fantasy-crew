@@ -290,22 +290,6 @@ class NotificationHub:
                     f"  - {sc['nombre']} ({sc.get('position', '')}){tag}: "
                     f"0 riv {b0:,} € | 1 riv {b1_txt} | 2+ riv {b2_txt} | ciegas {bb:,} €"
                 )
-        if summary.get("sniper_missed_bids"):
-            m_list = summary["sniper_missed_bids"]
-            m_names = ", ".join(esc(str(m.get("nombre", ""))) for m in m_list)
-            out.append(
-                f"\n🚨 <b>ALERTA CRÍTICA SNIPER 06:57:</b> {len(m_list)} puja(s) caducaron SIN ejecutarse "
-                f"(<b>{m_names}</b>). Revisa GitHub Actions / Cron-job.org."
-            )
-
-        pb_tg = summary.get("pending_round_bonus") or {}
-        if int(pb_tg.get("conservative_bonus_eur") or 0) > 0:
-            out.append(
-                f"  💵 Prima pendiente J{pb_tg.get('jornada_num', '?')}: "
-                f"<code>+{int(pb_tg['conservative_bonus_eur']):,} €</code> "
-                f"({esc(str(pb_tg.get('status_label', 'estimada conservadora')))})"
-            )
-
         if summary.get("pre_close_outcomes_today"):
             lines.append("\nDisparo Sniper 06:57 de hoy:")
             for po in summary["pre_close_outcomes_today"]:
@@ -384,6 +368,20 @@ class NotificationHub:
             f"💰 Caja: <b>{int(summary.get('starting_cash', 0)):,} €</b> → Proy: <b>{int(summary.get('projected_cash', 0)):,} €</b> "
             f"({'✅ Solvente' if summary.get('is_solvent') else '⚠️ Revisar Deuda'})",
         ]
+        pb_tg = summary.get("pending_round_bonus") or {}
+        if int(pb_tg.get("conservative_bonus_eur") or 0) > 0:
+            out.append(
+                f"💵 Prima pendiente J{pb_tg.get('jornada_num', '?')}: "
+                f"<code>+{int(pb_tg['conservative_bonus_eur']):,} €</code> "
+                f"({esc(str(pb_tg.get('status_label', 'estimada conservadora')))})"
+            )
+        if summary.get("sniper_missed_bids"):
+            m_list = summary["sniper_missed_bids"]
+            m_names = ", ".join(esc(str(m.get("nombre", ""))) for m in m_list)
+            out.append(
+                f"🚨 <b>ALERTA CRÍTICA SNIPER 06:57:</b> {len(m_list)} puja(s) caducaron SIN ejecutarse "
+                f"(<b>{m_names}</b>). Revisa GitHub Actions / Cron-job.org."
+            )
         if summary.get("high_value_clause_alerts"):
             for hvc in summary["high_value_clause_alerts"]:
                 out.append(

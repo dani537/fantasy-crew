@@ -634,12 +634,23 @@ class LeagueRulesEngine:
 
         round_windows: List[Tuple[int, pd.Timestamp, pd.Timestamp]] = []
         for jn, grp in cal_prim.groupby("_jn"):
-            first_ko = grp["_dt"].min()
-            # Filter out isolated postponed outlier matches > 6 days after round start for `round_end`
-            in_window = grp[grp["_dt"] <= first_ko + pd.Timedelta(days=5)]
-            last_ko = in_window["_dt"].max() if not in_window.empty else grp["_dt"].max()
-            round_end = last_ko + pd.Timedelta(hours=2, minutes=30)
-            round_windows.append((int(jn), first_ko, round_end))
+            dts = sorted(grp["_dt"].tolist())
+            if not dts:
+                continue
+            # Split into chronological clusters separated by > 5 days so split-rounds
+            # (e.g. Supercopa-advanced J23: 2 matches in Dec + 8 matches in Feb) keep BOTH windows,
+            # while ignoring isolated 1-match postponed outliers months later.
+            clusters: List[List[pd.Timestamp]] = [[dts[0]]]
+            for dt_v in dts[1:]:
+                if (dt_v - clusters[-1][-1]) > pd.Timedelta(days=5):
+                    clusters.append([dt_v])
+                else:
+                    clusters[-1].append(dt_v)
+            for c_idx, cl in enumerate(clusters):
+                if c_idx == 0 or len(cl) >= 2:
+                    f_ko = cl[0]
+                    r_end = cl[-1] + pd.Timedelta(hours=2, minutes=30)
+                    round_windows.append((int(jn), f_ko, r_end))
 
         round_windows.sort(key=lambda x: x[1])
 
@@ -685,8 +696,8 @@ class LeagueRulesEngine:
             and (not is_placeholder)
             and (0.15 <= hrs_to_cl <= 2.25)
         )
-        in_pre_solvency = (not is_placeholder) and (1.05 <= hrs_to_ko <= 3.25)
-        in_final_lineup = (not is_placeholder) and (0.10 <= hrs_to_ko <= 1.00)
+        in_pre_solvency = (not is_placeholder) and (1.35 < hrs_to_ko <= 3.25)
+        in_final_lineup = (not is_placeholder) and (0.10 <= hrs_to_ko <= 1.35)
 
         if active_jn is not None:
             phase = "IN_ROUND_ACTIVE"

@@ -42,7 +42,15 @@ import re
 import json
 import time
 import datetime
+from zoneinfo import ZoneInfo
 from typing import Dict, List, Any, Optional, Tuple
+
+MADRID_TZ = ZoneInfo("Europe/Madrid")
+
+
+def _ts_to_madrid_dt(ts: Any) -> datetime.datetime:
+    """Converts a Unix timestamp into a deterministic Europe/Madrid naive datetime (same on UTC CI and local PC)."""
+    return datetime.datetime.fromtimestamp(float(ts or 0), tz=datetime.timezone.utc).astimezone(MADRID_TZ).replace(tzinfo=None)
 
 import numpy as np
 import pandas as pd
@@ -441,7 +449,7 @@ def reconstruct_season_ownership_and_finances(
                 if r_id:
                     round_start_snapshots[int(r_id)] = {
                         "timestamp": item.get("date", 0),
-                        "date_str": datetime.datetime.fromtimestamp(item.get("date", 0)).strftime("%Y-%m-%d %H:%M:%S"),
+                        "date_str": _ts_to_madrid_dt(item.get("date", 0)).strftime("%Y-%m-%d %H:%M:%S"),
                         "squads": {uid: set(pids) for uid, pids in squads_state.items()},
                         "cash": dict(cash_state),
                     }
@@ -557,7 +565,7 @@ def build_enriched_bids_history(
 
             win_amount = int(entry.get("amount", 0) or 0)
             entry_ts = entry.get("date") or item_ts
-            entry_dt = datetime.datetime.fromtimestamp(entry_ts)
+            entry_dt = _ts_to_madrid_dt(entry_ts)
             dt_str = entry_dt.strftime("%Y-%m-%d %H:%M:%S")
             day_str = entry_dt.strftime("%Y-%m-%d")
 
@@ -1005,7 +1013,7 @@ def extract_rounds_matches_reports_and_lineups(
                     else:
                         game_dates = [g.get("date") for g in games if g.get("date")]
                         min_ts = min(game_dates) if game_dates else time.time()
-                        r_start_str = datetime.datetime.fromtimestamp(min_ts).strftime("%Y-%m-%d %H:%M:%S")
+                        r_start_str = _ts_to_madrid_dt(min_ts).strftime("%Y-%m-%d %H:%M:%S")
                         r_day_str = r_start_str[:10]
                         squads_at_start = {}
                         cash_at_start = {}
@@ -1032,7 +1040,7 @@ def extract_rounds_matches_reports_and_lineups(
                         l_points = _safe_int(lineup_obj.get("points"), 0)
                         l_pos = _safe_int(lineup_obj.get("position"), 0)
                         l_ts = lineup_obj.get("date")
-                        l_dt_str = datetime.datetime.fromtimestamp(l_ts).strftime("%Y-%m-%d %H:%M:%S") if l_ts else ""
+                        l_dt_str = _ts_to_madrid_dt(l_ts).strftime("%Y-%m-%d %H:%M:%S") if l_ts else ""
                         raw_pl_list = lineup_obj.get("players", [])
                         if isinstance(raw_pl_list, list):
                             aligned_pids = [_safe_int(p.get("id") if isinstance(p, dict) else p, 0) for p in raw_pl_list if p is not None]

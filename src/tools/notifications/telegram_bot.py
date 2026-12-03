@@ -61,17 +61,28 @@ class TelegramDirectorBot:
         return f"https://api.telegram.org/bot{self.token}"
 
     def _load_offset(self) -> int:
+        local_off = 0
         if os.path.exists(self.offset_path):
             try:
                 with open(self.offset_path, "r", encoding="utf-8") as f:
-                    return int(json.load(f).get("offset", 0))
+                    local_off = int(json.load(f).get("offset", 0))
             except Exception:
-                return 0
-        return 0
+                local_off = 0
+        cloud_off = 0
+        try:
+            cloud_off = int(self.memory.get_telegram_offset() or 0)
+        except Exception:
+            cloud_off = 0
+        return max(local_off, cloud_off)
 
     def _save_offset(self, offset: int) -> None:
+        off_i = int(offset)
         with open(self.offset_path, "w", encoding="utf-8") as f:
-            json.dump({"offset": int(offset)}, f)
+            json.dump({"offset": off_i}, f)
+        try:
+            self.memory.save_telegram_offset(off_i)
+        except Exception:
+            pass
 
     def send_reply(self, chat_id: str, text: str, parse_mode: Optional[str] = "HTML") -> bool:
         if not self.token:
@@ -834,8 +845,11 @@ Responde en español, directo, cercano y cuantitativo (máximo 180 palabras). Si
             return 0
 
         processed = 0
+        max_upd_id = 0
         for upd in updates:
             upd_id = int(upd.get("update_id", 0))
+            if upd_id > max_upd_id:
+                max_upd_id = upd_id
             self._save_offset(upd_id + 1)
 
             msg_obj = upd.get("message") or upd.get("edited_message") or {}
@@ -860,6 +874,18 @@ Responde en español, directo, cercano y cuantitativo (máximo 180 palabras). Si
             reply = self.handle_message_text(text)
             self.send_reply(chat_id, reply, parse_mode="HTML")
             processed += 1
+
+        # Explicitly ACK the highest processed update_id on Telegram's servers so ephemeral CI runners
+        # never re-read and re-reply to the same message on the next scheduled pulse!
+        if max_upd_id > 0:
+            try:
+                requests.get(
+                    f"{self.api_url}/getUpdates",
+                    params={"offset": max_upd_id + 1, "timeout": 0},
+                    timeout=8,
+                )
+            except Exception:
+                pass
 
         return processed
 

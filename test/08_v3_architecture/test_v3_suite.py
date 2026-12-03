@@ -2045,6 +2045,190 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
         )
         self.assertEqual(plan_dec2["settlement_context"]["days_settlement_to_kickoff"], 1)
 
+    def test_phase2_fixes_clause_guardrails_dispatcher_split_round_memory_and_http_error(self):
+        """
+        Comprehensive Phase 2 regression test covering:
+        - ClauseSniper mid_tier_overpay_block (blocks Javi Rodriguez 2.20x MODERATE profile)
+        - Guardrails v2 (pending_round_bonus_eur + FULL_AUTO clause cash deduction)
+        - LeagueRulesEngine split-round clusters (J23 Dec 2 + Feb 6 2027 BOTH visible) & widened FINAL_LINEUP_GUARD
+        - DynamicRoundDispatcher POST_ROUND_SETTLEMENT picks J15 even when J23 already exists in Primas_Jornadas
+        - StrategyMemory cloud-persisted directives & Telegram offset ACK
+        - AutopilotRunner HTTP_400 rejection never counted as success & kickoff-day counter-offer credit guard
+        """
+        from unittest.mock import patch, MagicMock
+        from src.tools.strategy_engine.clause_sniper import ClauseSniper
+        from src.tools.strategy_engine.replacement_cost import MarketScarcityEngine
+        from src.tools.coach_analytic.guardrails import validate_autopilot_plan_v2
+        from src.tools.strategy_engine.autopilot import AutopilotRunner
+        from src.tools.scheduler.dynamic_dispatcher import DynamicRoundDispatcher
+        from src.tools.notifications.telegram_bot import TelegramDirectorBot
+
+        # 1. ClauseSniper: Javi Rodriguez 2.20x overpay (2.27M VM, 5.0M clause, MODERATE) must be BLOCKED
+        rules = LeagueRulesEngine(credit_limit_ratio=0.25, market_max_user_sales=5, clause_enabled=True)
+        mkt_jr = pd.DataFrame([
+            {"player_id": 33839, "nombre": "Javi Rodríguez", "equipo": "Celta", "posicion": "Defensa", "precio": 2_270_000, "subida_24h": 40_000, "clausula_actual": 5_000_000, "media_puntos": 4.2, "propietario_liga": "Palmeroks", "estado": "ok"},
+            {"player_id": 9001, "nombre": "DF Libre 1", "equipo": "A", "posicion": "Defensa", "precio": 2_000_000, "subida_24h": 0, "clausula_actual": 0, "media_puntos": 4.4, "propietario_liga": "Libre", "estado": "ok"},
+            {"player_id": 9002, "nombre": "DF Libre 2", "equipo": "B", "posicion": "Defensa", "precio": 2_100_000, "subida_24h": 0, "clausula_actual": 0, "media_puntos": 4.3, "propietario_liga": "Libre", "estado": "ok"},
+            {"player_id": 9003, "nombre": "DF Libre 3", "equipo": "C", "posicion": "Defensa", "precio": 2_200_000, "subida_24h": 0, "clausula_actual": 0, "media_puntos": 4.2, "propietario_liga": "Libre", "estado": "ok"},
+        ])
+        xp_jr = pd.DataFrame([
+            {"player_id": 33839, "natural_pos": "DF", "valid_lines": "DF", "is_available": True, "p_start": 0.90, "p_start_healthy": 0.90, "xp_best": 4.5, "xp_healthy": 4.5, "best_line": "DF"},
+            {"player_id": 9001, "natural_pos": "DF", "valid_lines": "DF", "is_available": True, "p_start": 0.90, "p_start_healthy": 0.90, "xp_best": 4.4, "xp_healthy": 4.4, "best_line": "DF"},
+            {"player_id": 9002, "natural_pos": "DF", "valid_lines": "DF", "is_available": True, "p_start": 0.90, "p_start_healthy": 0.90, "xp_best": 4.3, "xp_healthy": 4.3, "best_line": "DF"},
+            {"player_id": 9003, "natural_pos": "DF", "valid_lines": "DF", "is_available": True, "p_start": 0.90, "p_start_healthy": 0.90, "xp_best": 4.2, "xp_healthy": 4.2, "best_line": "DF"},
+        ])
+        sc_eng = MarketScarcityEngine(mkt_jr, xp_jr, my_manager_name="Dani SR", rules=rules)
+        sniper = ClauseSniper(policy="VALUE_COMPOUND_VORP", rules=rules, league_ratio_cap=2.25)
+        targets = sniper.scan_offensive_targets(
+            df_market_today=mkt_jr,
+            xp_table=xp_jr,
+            efr_map={33839: 120_000.0},
+            my_manager_name="Dani SR",
+            my_current_xi_floor_by_pos={"DF": 1.6},
+            max_budget=8_000_000.0,
+            idle_cash_eur=8_000_000.0,
+            clauses_open=True,
+            scarcity_engine=sc_eng,
+        )
+        self.assertEqual([t["player_id"] for t in targets], [], "2.20x MODERATE mid-tier defender must be blocked!")
+
+        # 2. Guardrails v2: pending_round_bonus_eur unlocks valid non-KO bids & FULL_AUTO deducts clauses
+        plan_g = {
+            "starting_cash": 6_000_000.0,
+            "is_kickoff_day": False,
+            "clauses_open": True,
+            "can_use_credit_leverage": True,
+            "all_sales": [],
+            "routine_sales": [],
+            "solvency_sales": [],
+            "clause_snipes": [
+                {"player_id": 1, "nombre": "Star1", "amount": 4_000_000, "requires_human_approval": True},
+                {"player_id": 2, "nombre": "Star2", "amount": 4_000_000, "requires_human_approval": True},
+            ],
+            "market_bids": [{"player_id": 3, "nombre": "Bid1", "amount": 3_500_000, "win_prob_est": 1.0}],
+            "defensive_shields": [],
+            "preventive_listings": [],
+        }
+        val_g = validate_autopilot_plan_v2(
+            plan=plan_g,
+            squad_value=40_000_000.0,
+            unlocked_collateral=0.0,
+            pending_round_bonus_eur=2_000_000.0,
+            auto_execute_clauses=True,
+        )
+        self.assertEqual(len(val_g["approved_plan"]["clause_snipes"]), 1, "Second 4M clause must be blocked once first 4M deducted from 6M cash!")
+        self.assertEqual(val_g["projected_cash"], 2_000_000.0)
+        self.assertEqual(len(val_g["approved_plan"]["market_bids"]), 1, "Pending +2M bonus must allow 3.5M bid on 2M remaining cash!")
+
+        # 3. LeagueRulesEngine split-round J23 clusters (Dec 2 + Feb 6 2027) & 75m FINAL_LINEUP_GUARD
+        cal_split = pd.DataFrame([
+            {"round_id": 4921, "jornada_num": 23, "part": 1, "match_id": 1, "fecha_hora": "2026-12-02 18:00:00"},
+            {"round_id": 4921, "jornada_num": 23, "part": 1, "match_id": 2, "fecha_hora": "2026-12-02 20:30:00"},
+            {"round_id": 4921, "jornada_num": 23, "part": 1, "match_id": 3, "fecha_hora": "2027-02-06 15:00:00"},
+            {"round_id": 4921, "jornada_num": 23, "part": 1, "match_id": 4, "fecha_hora": "2027-02-06 17:30:00"},
+            {"round_id": 4913, "jornada_num": 15, "part": 1, "match_id": 5, "fecha_hora": "2026-12-04 20:00:00"},
+        ])
+        p_feb = rules.compute_round_phase(now_ts=pd.Timestamp("2027-02-04 12:00:00"), df_calendar=cal_split)
+        self.assertEqual(p_feb.target_jornada_num, 23)
+        self.assertEqual(p_feb.next_kickoff_ts.strftime("%Y-%m-%d"), "2027-02-06")
+        p_flg = rules.compute_round_phase(now_ts=pd.Timestamp("2026-12-04 19:45:00"), df_calendar=cal_split)
+        self.assertTrue(p_flg.in_final_lineup_guard_window, "1.25h before kickoff must be inside widened FINAL_LINEUP_GUARD")
+
+        # 4. DynamicRoundDispatcher POST_ROUND_SETTLEMENT: J15 fires even though J23 is already in Primas_Jornadas!
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "disp.db")
+            mem = StrategyMemoryLedger(db_path=db_p, sync_sheets=False)
+            mem.mark_round_event_fired("J23_POST_ROUND_SETTLEMENT", 23, "POST_ROUND_SETTLEMENT", "OK", "already done")
+            import sqlite3
+            with sqlite3.connect(db_p) as conn:
+                pd.DataFrame([
+                    {"Jornada": "Jornada 23", "Manager": "Dani SR", "User ID": "9878097", "Puntos": 12, "Prima Recibida": "1.350.000 €", "Fecha": "2026-12-03 17:03:21"},
+                    {"Jornada": "Jornada 15", "Manager": "Dani SR", "User ID": "9878097", "Puntos": 55, "Prima Recibida": "3.200.000 €", "Fecha": "2026-12-08 16:45:00"},
+                ]).to_sql("Primas_Jornadas", conn, if_exists="replace", index=False)
+                pd.DataFrame([
+                    {"round_id": 4914, "jornada_num": 16, "part": 1, "match_id": 99, "fecha_hora": "2026-12-11 20:00:00"},
+                ]).to_sql("Partidos_Calendario", conn, if_exists="replace", index=False)
+
+            disp = DynamicRoundDispatcher(db_path=db_p)
+            disp.memory = mem
+            with patch.object(disp, "_ensure_full_warehouse_ready"), \
+                 patch("src.tools.strategy_engine.autopilot.AutopilotRunner") as m_ap:
+                m_ap.return_value.execute_cycle.return_value = {"projected_cash": 10_000_000, "plan": {"lineup": {"formation": "4-4-2"}}}
+                res_d = disp.check_and_dispatch(
+                    now_ts=pd.Timestamp("2026-12-08 18:15:00"),
+                    mode="DRY_RUN",
+                    notify=False,
+                    drain_telegram=False,
+                )
+            self.assertTrue(res_d["triggered"])
+            self.assertEqual(res_d["event_key"], "J15_POST_ROUND_SETTLEMENT")
+
+            # 5. StrategyMemory cloud-persisted directives & Telegram offset survive local JSON loss
+            mem.directives_path = os.path.join(td, "directives.json")
+            mem.add_user_directive("untouchable", "Arda Güler", source="TELEGRAM")
+            os.remove(mem.directives_path)
+            reloaded = mem._load_local_directives_dict()
+            self.assertIn("Arda Güler", reloaded["untouchables"])
+            mem.save_telegram_offset(987654)
+            self.assertEqual(mem.get_telegram_offset(), 987654)
+
+        # 6. AutopilotRunner HTTP_400 never counts as success & kickoff-day rival counter-offer never uses credit
+        self.assertFalse(AutopilotRunner._is_action_succeeded({"status": "HTTP_400"}))
+        self.assertFalse(AutopilotRunner._is_action_succeeded({"status": "ERROR"}))
+        self.assertTrue(AutopilotRunner._is_action_succeeded({"status": "OK"}))
+        self.assertTrue(AutopilotRunner._is_action_succeeded({"status": "DRY_RUN"}))
+        self.assertFalse(AutopilotRunner._is_live_action_executed({"status": "DRY_RUN"}))
+        self.assertFalse(AutopilotRunner._is_live_action_executed({"status": "HTTP_403"}))
+        self.assertTrue(AutopilotRunner._is_live_action_executed({"status": "OK"}))
+
+        ap_dummy = AutopilotRunner.__new__(AutopilotRunner)
+        ap_dummy.mode = "FULL_AUTO"
+        ap_dummy.dry_run = False
+        ap_dummy.rules = rules
+        ap_dummy.memory = MagicMock()
+        mock_ma = MagicMock()
+        ko_phase = rules.compute_round_phase(now_ts=pd.Timestamp("2026-12-04 09:00:00"), df_calendar=cal_split)
+        self.assertTrue(ko_phase.must_be_solvent_now)
+        rn_ko = {
+            "counter_offers": [{
+                "offer_id": 555, "player_id": 777, "nombre": "Crack Rival", "amount": 5_000_000,
+                "verdict": "ACEPTABLE_SI_MEJORA_XI", "matching_outgoing_offer_id": 0, "matching_outgoing_amount": 0,
+            }],
+            "outgoing_bids": [],
+            "total_locked_credit_eur": 0,
+        }
+        res_ko_neg = ap_dummy._execute_rival_negotiations_cleanup(
+            rival_negotiations=rn_ko,
+            ctx={"current_cash": 1_000_000.0, "squad_df": pd.DataFrame([{"player_id": 1}]), "date": "2026-12-04"},
+            approved_plan={"all_sales": []},
+            market_actions=mock_ma,
+            phase_ctx=ko_phase,
+            base_max_bid=15_000_000.0,
+            execution_results=[],
+            queued_decisions=[],
+        )
+        mock_ma.accept_offer.assert_not_called()
+        self.assertEqual(res_ko_neg["acquired_pids"], set(), "Kickoff-day counter-offer exceeding cash MUST NOT use credit!")
+
+        # 7. TelegramDirectorBot.poll_once explicitly ACKs processed updates on Telegram servers
+        with tempfile.TemporaryDirectory() as td2:
+            bot = TelegramDirectorBot(token="FAKE_TOKEN", allowed_chat_id="12345", offset_path=os.path.join(td2, "off.json"))
+            bot.memory = StrategyMemoryLedger(db_path=os.path.join(td2, "tg.db"), sync_sheets=False)
+            fake_get_resp = MagicMock(status_code=200)
+            fake_get_resp.json.return_value = {
+                "ok": True,
+                "result": [{"update_id": 500, "message": {"chat": {"id": 12345}, "text": "/ayuda"}}],
+            }
+            fake_ack_resp = MagicMock(status_code=200)
+            fake_ack_resp.json.return_value = {"ok": True, "result": []}
+            with patch("src.tools.notifications.telegram_bot.requests.get", side_effect=[fake_get_resp, fake_ack_resp]) as m_get, \
+                 patch.object(bot, "send_reply", return_value=True):
+                n_proc = bot.poll_once(timeout_sec=1)
+            self.assertEqual(n_proc, 1)
+            self.assertEqual(m_get.call_count, 2, "poll_once must send explicit ACK getUpdates(offset=501)!")
+            self.assertEqual(m_get.call_args_list[1].kwargs["params"]["offset"], 501)
+            self.assertEqual(bot.memory.get_telegram_offset(), 501)
+
 
 if __name__ == "__main__":
     unittest.main()

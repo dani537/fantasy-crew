@@ -466,6 +466,8 @@ def validate_autopilot_plan_v2(
     max_user_sales: int = 5,
     credit_limit_ratio: float = 0.25,
     auto_execute_important_sales: bool = False,
+    pending_round_bonus_eur: float = 0.0,
+    auto_execute_clauses: bool = False,
 ) -> dict:
     """
     Validates a `PortfolioOptimizer.generate_daily_plan` output (v3 rules-compliant).
@@ -518,14 +520,15 @@ def validate_autopilot_plan_v2(
             blocked.append({**c, "blocked_reason": "Cláusula requiere superávit de caja positivo (>= 0 €)"})
             continue
         kept_clauses.append(c)
-        if not c.get("requires_human_approval", False):
+        if auto_execute_clauses or not c.get("requires_human_approval", False):
             cash -= amt
     approved["clause_snipes"] = kept_clauses
 
-    # 3. Bids (settle tomorrow): official max bid & top-K collateral-backed leverage
+    # 3. Bids (settle tomorrow): official max bid & top-K collateral-backed leverage (+ conservative pending bonus on non-kickoff days)
     credit_line = float(credit_limit_ratio) * float(squad_value)
     can_use_credit = bool(plan.get("can_use_credit_leverage", not plan.get("is_kickoff_day", False)))
-    max_exposure = cash + min(credit_line, max(0.0, unlocked_collateral) * 0.85)
+    eff_pending_bonus = 0.0 if bool(plan.get("is_kickoff_day", False)) else max(0.0, float(pending_round_bonus_eur or 0.0))
+    max_exposure = cash + eff_pending_bonus + min(credit_line, max(0.0, unlocked_collateral) * 0.85)
     if not can_use_credit:
         max_exposure = max(0.0, cash)
     kept_bids, committed, nominal_committed = [], 0.0, 0.0
@@ -554,7 +557,7 @@ def validate_autopilot_plan_v2(
             blocked.append({**sh, "blocked_reason": "Blindaje sin superávit de caja"})
             continue
         kept_shields.append(sh)
-        if not sh.get("requires_human_approval", False):
+        if auto_execute_clauses or not sh.get("requires_human_approval", False):
             cash -= spend
     approved["defensive_shields"] = kept_shields
 
