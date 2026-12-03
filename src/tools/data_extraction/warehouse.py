@@ -208,7 +208,8 @@ class BiwengerWarehouse:
                 ws = self.spreadsheet.worksheet(table_name)
                 vals = ws.get_all_values()
                 if len(vals) > 1:
-                    return pd.DataFrame(vals[1:], columns=vals[0])
+                    from src.tools.data_extraction.sync_local import _values_to_typed_df
+                    return _values_to_typed_df(vals)
             except Exception:
                 pass
         return pd.DataFrame()

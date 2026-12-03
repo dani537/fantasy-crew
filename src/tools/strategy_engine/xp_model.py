@@ -40,6 +40,37 @@ UNAVAILABLE_STATES = {"injured", "suspended", "sanctioned", "lesionado", "sancio
 WARNED_STATES = {"warned", "apercibido", "yellow_card_risk"}
 
 
+_TEAM_ALIASES: Dict[str, str] = {
+    "athletic club": "athletic",
+    "athletic bilbao": "athletic",
+    "atletico de madrid": "atletico",
+    "atletico madrid": "atletico",
+    "fc barcelona": "barcelona",
+    "rc celta": "celta",
+    "celta de vigo": "celta",
+    "rcd espanyol": "espanyol",
+    "deportivo alaves": "alaves",
+    "deportivo de la coruna": "deportivo",
+    "rc deportivo": "deportivo",
+    "real betis": "betis",
+    "racing de santander": "racing",
+    "real racing club": "racing",
+    "real valladolid": "valladolid",
+    "ud las palmas": "las palmas",
+    "cd leganes": "leganes",
+    "ca osasuna": "osasuna",
+    "getafe cf": "getafe",
+    "girona fc": "girona",
+    "rcd mallorca": "mallorca",
+    "sevilla fc": "sevilla",
+    "valencia cf": "valencia",
+    "villarreal cf": "villarreal",
+    "elche cf": "elche",
+    "levante ud": "levante",
+    "malaga cf": "malaga",
+}
+
+
 @lru_cache(maxsize=8192)
 def _norm_text(s: object) -> str:
     if s is None or (isinstance(s, float) and np.isnan(s)):
@@ -49,6 +80,104 @@ def _norm_text(s: object) -> str:
         c for c in unicodedata.normalize("NFD", txt) if unicodedata.category(c) != "Mn"
     )
     return " ".join(txt.split())
+
+
+@lru_cache(maxsize=512)
+def _norm_team(s: object) -> str:
+    base = _norm_text(s)
+    return _TEAM_ALIASES.get(base, base)
+
+
+def build_comuniate_lookup(entries: List[Tuple[str, str, Any]]) -> Dict[str, Any]:
+    """
+    Builds a team-aware accent/surname-tolerant lookup index from `(team, player_name, payload)` tuples.
+    Handles real Biwenger vs Comuniate discrepancies:
+      - Accents: `Tchouaméni` <-> `Tchouameni`
+      - Short vs full names: `Berenguer` <-> `Álex Berenguer`, `Remiro` <-> `Alex Remiro`,
+        `Cancelo` <-> `Joao Cancelo`, `Cepeda` <-> `Lucas Cepeda`, `Hinojo` <-> `Roger Hinojo`
+      - Abbreviated first name: `Fer Niño` <-> `Fernando Niño`
+    """
+    by_team_exact: Dict[Tuple[str, str], Any] = {}
+    by_name_exact: Dict[str, Any] = {}
+    by_name_count: Dict[str, int] = {}
+    by_team_list: Dict[str, List[Tuple[str, Tuple[str, ...], Any]]] = {}
+    teams_present: Set[str] = set()
+
+    for raw_eq, raw_nm, payload in entries:
+        nm = _norm_text(raw_nm)
+        if not nm:
+            continue
+        eq = _norm_team(raw_eq)
+        if eq:
+            teams_present.add(eq)
+            by_team_exact[(eq, nm)] = payload
+            toks = tuple(t for t in nm.split() if len(t) >= 2)
+            by_team_list.setdefault(eq, []).append((nm, toks, payload))
+        by_name_count[nm] = by_name_count.get(nm, 0) + 1
+        by_name_exact[nm] = payload
+
+    unique_by_name = {nm: val for nm, val in by_name_exact.items() if by_name_count.get(nm, 0) == 1}
+    return {
+        "by_team_exact": by_team_exact,
+        "unique_by_name": unique_by_name,
+        "by_name_exact": by_name_exact,
+        "by_team_list": by_team_list,
+        "teams_present": teams_present,
+    }
+
+
+def lookup_comuniate_entry(lookup: Dict[str, Any], raw_team: object, raw_name: object) -> Optional[Any]:
+    """Resolves a player's Comuniate payload cleanly with exact, token-subset, and unique-surname matching."""
+    nm = _norm_text(raw_name)
+    if not nm:
+        return None
+    eq = _norm_team(raw_team)
+
+    # 1. Exact (team, name)
+    if eq:
+        hit = lookup["by_team_exact"].get((eq, nm))
+        if hit is not None:
+            return hit
+
+    # 2. Globally unique exact name
+    hit = lookup["unique_by_name"].get(nm)
+    if hit is not None:
+        return hit
+
+    # 3. Within-team token-subset & surname matching (handles `Berenguer` <-> `Alex Berenguer`, `Fer Nino` <-> `Fernando Nino`)
+    team_entries = lookup["by_team_list"].get(eq, []) if eq else []
+    if team_entries:
+        q_toks = tuple(t for t in nm.split() if len(t) >= 2)
+        q_set = set(q_toks)
+        if q_set:
+            subset_hits = [
+                pay for _, c_toks, pay in team_entries
+                if q_set.issubset(set(c_toks)) or set(c_toks).issubset(q_set)
+            ]
+            if len(subset_hits) == 1:
+                return subset_hits[0]
+        if q_toks and len(q_toks[-1]) >= 4:
+            q_last = q_toks[-1]
+            last_hits = [
+                pay for _, c_toks, pay in team_entries
+                if c_toks and (c_toks[-1] == q_last or q_last in c_toks)
+            ]
+            if len(last_hits) == 1:
+                return last_hits[0]
+            # First-name prefix + matching surname (e.g. `fer nino` -> `fernando nino`)
+            if len(q_toks) >= 2 and len(last_hits) > 1:
+                pref = q_toks[0][:3]
+                pref_hits = [
+                    pay for _, c_toks, pay in team_entries
+                    if len(c_toks) >= 2 and c_toks[-1] == q_last and c_toks[0].startswith(pref)
+                ]
+                if len(pref_hits) == 1:
+                    return pref_hits[0]
+
+    # 4. Fallback non-unique exact name (only if team wasn't known)
+    if not eq:
+        return lookup["by_name_exact"].get(nm)
+    return None
 
 
 @lru_cache(maxsize=256)
@@ -428,8 +557,8 @@ class ExpectedPointsEngine:
                 xgvs = cal_j["xg_visitante_eci"].values if "xg_visitante_eci" in cal_j.columns else [0.0] * len(cal_j)
                 ests = cal_j["estado_partido"].values if "estado_partido" in cal_j.columns else ["pending"] * len(cal_j)
                 for l_r, v_r, p1_r, p2_r, xgl_r, xgv_r, st_r in zip(locs, viss, p1s, p2s, xgls, xgvs, ests):
-                    loc = _norm_text(l_r)
-                    vis = _norm_text(v_r)
+                    loc = _norm_team(l_r)
+                    vis = _norm_team(v_r)
                     st_low = str(st_r or "pending").strip().lower()
                     if st_low in ("postponed", "aplazado", "suspended", "cancelled"):
                         if loc:
@@ -452,9 +581,8 @@ class ExpectedPointsEngine:
                         postponed_teams.discard(vis)
                         team_match_ctx[vis] = (False, p2, xgv, xgl)
 
-        # 3. Build Comuniate Starter Map for `target_jornada_num`
-        comuniate_map: Dict[Tuple[str, str], Tuple[float, bool]] = {}
-        comuniate_by_name: Dict[str, Tuple[float, bool]] = {}
+        # 3. Build Comuniate Starter Map for `target_jornada_num` (accent, team-alias & surname-aware)
+        comuniate_entries: List[Tuple[str, str, Tuple[float, bool]]] = []
         has_comuniate_round = (df_comuniate_round is not None and not df_comuniate_round.empty)
         if has_comuniate_round:
             c_n = df_comuniate_round["nombre"].values if "nombre" in df_comuniate_round.columns else [""] * len(df_comuniate_round)
@@ -463,11 +591,7 @@ class ExpectedPointsEngine:
             c_s = df_comuniate_round["suplente"].values if "suplente" in df_comuniate_round.columns else [""] * len(df_comuniate_round)
             c_d = df_comuniate_round["duda"].values if "duda" in df_comuniate_round.columns else ["0"] * len(df_comuniate_round)
             for nm_r, eq_r, tit_r, sup_r, dud_r in zip(c_n, c_e, c_t, c_s, c_d):
-                nm = _norm_text(nm_r)
-                if not nm:
-                    continue
-                eq = _norm_text(eq_r)
-                raw_tit = str(tit_r).replace("%", "").strip()
+                raw_tit = str(tit_r).replace("%", "").replace(",", ".").strip()
                 try:
                     p_st = float(raw_tit)
                     if p_st > 1.0:
@@ -476,9 +600,9 @@ class ExpectedPointsEngine:
                     p_st = 0.75 if not str(sup_r).strip() else 0.55
                 is_duda = str(dud_r).strip() in ("1", "True", "true", "SÍ")
                 val_tup = (float(min(1.0, max(0.0, p_st))), is_duda)
-                comuniate_map[(eq, nm)] = val_tup
-                if nm not in comuniate_by_name:
-                    comuniate_by_name[nm] = val_tup
+                comuniate_entries.append((str(eq_r or ""), str(nm_r or ""), val_tup))
+        comuniate_lookup = build_comuniate_lookup(comuniate_entries)
+        comuniate_teams_present: Set[str] = comuniate_lookup["teams_present"]
 
         # 4. Score Every Player & Multiposition Line via flat array iteration (zero iterrows)
         n_m = len(mkt)
@@ -520,7 +644,7 @@ class ExpectedPointsEngine:
             nombre = str(nombre_arr[i] or "")
             equipo = str(equipo_arr[i] or "")
             norm_nm = _norm_text(nombre)
-            norm_eq = _norm_text(equipo)
+            norm_eq = _norm_team(equipo)
 
             est_raw = estado_arr[i]
             estado = str(est_raw if est_raw is not None and est_raw == est_raw else "ok").strip().lower() or "ok"
@@ -560,14 +684,14 @@ class ExpectedPointsEngine:
             is_duda = estado in ("doubt", "duda", "doubtful")
             p_start: Optional[float] = None
 
-            c_hit = comuniate_map.get((norm_eq, norm_nm)) or comuniate_by_name.get(norm_nm)
+            c_hit = lookup_comuniate_entry(comuniate_lookup, equipo, nombre) if has_comuniate_round else None
             if c_hit is not None:
                 p_start, c_duda = c_hit
                 is_duda = is_duda or c_duda
             else:
                 raw_ct = raw_ct_arr[i]
                 if raw_ct is not None and raw_ct == raw_ct:
-                    sct = str(raw_ct).replace("%", "").strip()
+                    sct = str(raw_ct).replace("%", "").replace(",", ".").strip()
                     if sct and sct not in ("nan", "None"):
                         try:
                             val_ct = float(sct)
@@ -576,8 +700,10 @@ class ExpectedPointsEngine:
                             p_start = None
 
             if p_start is None:
-                if has_comuniate_round:
-                    p_start = 0.18 * rec_st_rate + 0.06
+                if has_comuniate_round and (not norm_eq or norm_eq in comuniate_teams_present):
+                    # Team HAS a Comuniate preview for this round and player is absent from predicted XI:
+                    # apply bench/rotation probability (without over-crushing regular starters on borderline misses)
+                    p_start = 0.26 * rec_st_rate + 0.08
                 elif n_apps > 0.0:
                     p_start = 0.65 * rec_st_rate + 0.35 * min(0.90, max(0.05, precio / 6_000_000.0))
                 else:

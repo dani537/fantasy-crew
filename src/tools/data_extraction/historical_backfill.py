@@ -1375,9 +1375,20 @@ def backfill_and_repair_historico_continuo(
 
             curr_ct = str(row.get("comuniate_titular", "")).strip()
             curr_cd = str(row.get("comuniate_duda", "")).strip()
-            if d_str == today_str and pname_low in comuniate_map_today:
-                repaired_com_tit.append(comuniate_map_today[pname_low].get("titular", curr_ct))
-                repaired_com_duda.append(comuniate_map_today[pname_low].get("duda", curr_cd))
+            com_hit_today = None
+            if d_str == today_str and comuniate_map_today:
+                if isinstance(comuniate_map_today, dict) and "by_team_exact" in comuniate_map_today:
+                    from src.tools.strategy_engine.xp_model import lookup_comuniate_entry
+                    com_hit_today = lookup_comuniate_entry(
+                        comuniate_map_today,
+                        str(row.get("equipo", "") or ""),
+                        str(row.get("nombre", "") or ""),
+                    )
+                elif pname_low in comuniate_map_today:
+                    com_hit_today = comuniate_map_today[pname_low]
+            if com_hit_today is not None:
+                repaired_com_tit.append(com_hit_today.get("titular", curr_ct))
+                repaired_com_duda.append(com_hit_today.get("duda", curr_cd))
             else:
                 repaired_com_tit.append(curr_ct)
                 repaired_com_duda.append(curr_cd)
@@ -1928,18 +1939,23 @@ def run_historical_pipeline(
         except Exception:
             pass
 
-    comuniate_map_today: Dict[str, Dict[str, Any]] = {}
+    comuniate_entries_today = []
     if os.path.exists("./data/raw/comuniate.csv"):
         try:
             df_com = pd.read_csv("./data/raw/comuniate.csv")
             for _, r in df_com.iterrows():
-                pname = str(r.get("nombre", "")).strip().lower()
-                comuniate_map_today[pname] = {
-                    "titular": r.get("titularidad", ""),
-                    "duda": r.get("duda", ""),
-                }
+                comuniate_entries_today.append((
+                    str(r.get("equipo", "") or ""),
+                    str(r.get("nombre", "") or ""),
+                    {
+                        "titular": r.get("titularidad", ""),
+                        "duda": r.get("duda", ""),
+                    },
+                ))
         except Exception:
             pass
+    from src.tools.strategy_engine.xp_model import build_comuniate_lookup
+    comuniate_map_today: Dict[str, Any] = build_comuniate_lookup(comuniate_entries_today) if comuniate_entries_today else {}
 
     if extract_comuniate_history:
         try:
@@ -1950,12 +1966,20 @@ def run_historical_pipeline(
                     int(j) for j in pd.to_numeric(df_existing_com_h["id_jornada"], errors="coerce").dropna().tolist()
                 }
             expected_jns = set()
+            pending_jns: List[int] = []
             for r_meta in (season_rounds or []):
                 st_r = str(r_meta.get("status", "")).strip().lower()
+                dig = "".join(c for c in str(r_meta.get("short") or r_meta.get("name") or "") if c.isdigit())
+                if not dig:
+                    continue
+                jn_val = int(dig)
                 if st_r in {"finished", "active"}:
-                    dig = "".join(c for c in str(r_meta.get("short") or r_meta.get("name") or "") if c.isdigit())
-                    if dig:
-                        expected_jns.add(int(dig))
+                    expected_jns.add(jn_val)
+                elif st_r == "pending":
+                    pending_jns.append(jn_val)
+            # Also include the earliest upcoming `pending` round (e.g. J15 before Friday kickoff!)
+            if pending_jns:
+                expected_jns.add(min(pending_jns))
             missing_jns = sorted(expected_jns - existing_jns) if expected_jns else ([] if len(df_existing_com_h) >= 2500 else None)
 
             if existing_jns and missing_jns == []:

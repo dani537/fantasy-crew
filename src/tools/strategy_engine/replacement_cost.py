@@ -505,8 +505,9 @@ class MarketScarcityEngine:
 
         line_avail_mask = (self._u_pos_mask & target_mask) != 0
 
-        # Path 1: Affordable free agents
-        max_free_vm = budget_eur / (1.0 + self.auction_overbid_pct)
+        # Path 1: Affordable free agents (enforce >= 6% realistic competitive overbid friction)
+        eff_overbid = max(0.06, float(self.auction_overbid_pct))
+        max_free_vm = budget_eur / (1.0 + eff_overbid)
         aff_free_xps = self._u_xp_healthy[line_avail_mask & self._u_is_free_avail & (self._u_precio <= max_free_vm)]
         best_free_xp = 2.4
         free_wait_rounds = 1.0
@@ -576,6 +577,7 @@ class MarketScarcityEngine:
         in_current_xi: bool,
         rep_profile: ReplacementProfile,
         is_untouchable: bool = False,
+        squad_size: int = 18,
     ) -> str:
         """
         Classifies an owned player into one of 4 structural portfolio roles:
@@ -602,7 +604,16 @@ class MarketScarcityEngine:
         if is_elite_xp or is_scarce_star or is_high_value_anchor:
             return "FRANCHISE_CORE"
 
-        if in_current_xi and (xp_healthy >= max(4.1, self.p60_starter_xp - 0.3) or p_start_healthy >= 0.72):
+        is_thin_squad_xi_starter = bool(
+            in_current_xi
+            and squad_size <= 13
+            and (xp_healthy >= 3.8 or price >= 3_500_000)
+        )
+        if in_current_xi and (
+            xp_healthy >= max(4.1, self.p60_starter_xp - 0.3)
+            or p_start_healthy >= 0.72
+            or is_thin_squad_xi_starter
+        ):
             return "STRUCTURAL_STARTER"
 
         if efr_72h >= 25_000 or (not in_current_xi and price >= 1_000_000 and xp_healthy < self.p60_starter_xp):
@@ -697,7 +708,15 @@ def evaluate_hold_vs_sell_npv(
 
     # Expected price drift if held:
     # During absence/downtrend, price decays with damping (capped at -18% for moderate injuries, -32% for >=45d);
-    # once healthy & playing, elite starters stabilize/recover partially.
+    # once healthy & playing, regular starters dampen short-term noise so -40k/d ripples don't trigger panic sales.
+    is_healthy_starter_pre = bool(
+        is_available
+        and absence_days == 0
+        and (
+            xp_healthy >= max(4.0, scarcity_engine.p60_starter_xp * 0.90)
+            or (p_start_healthy >= 0.75 and xp_healthy >= max(3.5, scarcity_engine.p60_starter_xp * 0.80))
+        )
+    )
     if not is_available or absence_days > 0:
         daily_decay = min(0.0, float(efr_72h) / 3.0)
         if daily_decay == 0.0:
@@ -707,9 +726,12 @@ def evaluate_hold_vs_sell_npv(
         if active_rounds_if_held >= 3 and xp_healthy >= scarcity_engine.p60_starter_xp:
             # Partial post-return price recovery when player returns to starting XI
             est_price_drift_hold *= 0.65
+    elif is_healthy_starter_pre:
+        # Healthy regular starter: dampened momentum (prevents 3-day market ripples from inventing a phantom collapse)
+        est_price_drift_hold = float(np.clip(efr_72h * 1.15, -market_price * 0.12, market_price * 0.25))
     else:
-        # Healthy player: 10-day damped momentum
-        est_price_drift_hold = float(np.clip(efr_72h * 1.9, -market_price * 0.22, market_price * 0.35))
+        # Non-starter / speculative flip: responsive 7-day momentum
+        est_price_drift_hold = float(np.clip(efr_72h * 1.65, -market_price * 0.20, market_price * 0.30))
 
     terminal_asset_hold = market_price + est_price_drift_hold
     npv_hold_eur = hold_points_6r * point_shadow_value_eur + terminal_asset_hold

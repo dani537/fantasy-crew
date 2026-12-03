@@ -252,9 +252,62 @@ class AutopilotRunner:
             mgrs_today=mgrs_today,
             squad_df=squad_df,
             current_cash=current_cash,
+            live_standings=delta_state.get("live_standings"),
+            df_calendar=full_cal,
         )
+        settled_jornadas = set(standings_snapshot.get("settled_jornadas") or [])
+
+        # Estimate conservative pending bonus from an active / just-finished complete round
+        # whose payout arrives strictly BEFORE `phase_ctx.next_kickoff_ts` (0 € on kickoff day!).
+        pending_round_bonus: Dict[str, Any] = {
+            "jornada_num": 0,
+            "round_id": 0,
+            "raw_bonus_eur": 0,
+            "conservative_bonus_eur": 0,
+            "points_scored": 0.0,
+            "round_rank": 0,
+            "all_matches_finished": False,
+            "expected_payout_ts": None,
+            "status_label": "",
+            "reason": "NONE",
+        }
+        try:
+            cand_unsettled = self.rules.find_unsettled_complete_round(
+                now_ts=now_ts,
+                df_calendar=full_cal,
+                phase_ctx=phase_ctx,
+                settled_jornadas=settled_jornadas,
+            )
+            if cand_unsettled is not None and not phase_ctx.must_be_solvent_now:
+                live_rnd_info = None
+                if delta_state.get("is_live") and int(cand_unsettled.get("round_id") or 0) > 0:
+                    live_rnd_info = delta_refresher.fetch_round_live_standing(
+                        round_id=int(cand_unsettled["round_id"]),
+                        league_id=league_id,
+                        team_id=team_id,
+                        team_name=team_name,
+                        jornada_num=int(cand_unsettled["jornada_num"]),
+                    )
+                locked_xi_ids, locked_xi_solvent = self._load_locked_round_lineup_from_db(
+                    jornada_num=int(cand_unsettled["jornada_num"]),
+                    team_name=team_name,
+                )
+                pending_round_bonus = self.rules.estimate_pending_round_bonus(
+                    now_ts=now_ts,
+                    df_calendar=full_cal,
+                    phase_ctx=phase_ctx,
+                    settled_jornadas=settled_jornadas,
+                    live_round_info=live_rnd_info,
+                    df_reports_past=self.view.get_past_match_reports(),
+                    locked_lineup_ids=locked_xi_ids,
+                    locked_lineup_solvent=locked_xi_solvent,
+                )
+        except Exception as e_pb:
+            print(f"⚠️ Aviso estimando prima pendiente de jornada en curso: {e_pb}")
+
         is_solvent_now = (current_cash >= 0.0) if phase_ctx.must_be_solvent_now else (
-            current_cash + float(squad_df["precio"].sum() if not squad_df.empty else 0.0) > 0.0
+            current_cash + float(pending_round_bonus.get("conservative_bonus_eur") or 0.0)
+            + float(squad_df["precio"].sum() if not squad_df.empty else 0.0) > 0.0
         )
 
         return {
@@ -264,6 +317,8 @@ class AutopilotRunner:
             "league_name": league_name,
             "league_id": league_id,
             "current_cash": current_cash,
+            "pending_round_bonus": pending_round_bonus,
+            "pending_round_bonus_eur": float(pending_round_bonus.get("conservative_bonus_eur") or 0.0),
             "is_solvent": bool(is_solvent_now),
             "standings_snapshot": standings_snapshot,
             "squad_df": squad_df,
@@ -347,24 +402,51 @@ class AutopilotRunner:
             pass
         return sold_ids
 
+    def _load_locked_round_lineup_from_db(
+        self,
+        jornada_num: int,
+        team_name: str,
+    ) -> tuple[List[int], bool]:
+        """Reads our locked XI IDs and solvency (`puntua_jornada`) for `jornada_num` from `Alineaciones_Jornadas`."""
+        try:
+            import sqlite3
+            with sqlite3.connect(self.db_path) as conn:
+                df_al = pd.read_sql(
+                    "SELECT titulares_ids, puntua_jornada FROM Alineaciones_Jornadas "
+                    "WHERE jornada_num = ? AND LOWER(TRIM(manager)) = LOWER(TRIM(?)) LIMIT 1",
+                    conn,
+                    params=(int(jornada_num), str(team_name)),
+                )
+            if df_al.empty:
+                return [], True
+            raw_ids = str(df_al.iloc[0].get("titulares_ids") or "")
+            xi_ids = [int(x.strip()) for x in raw_ids.split(",") if x.strip().isdigit()]
+            puntua = str(df_al.iloc[0].get("puntua_jornada") or "SÍ").strip().upper()
+            is_solv = puntua not in ("NO", "0", "FALSE")
+            return xi_ids, is_solv
+        except Exception:
+            return [], True
+
     def _load_causal_standings_snapshot(
         self,
         team_name: str,
         mgrs_today: pd.DataFrame,
         squad_df: pd.DataFrame,
         current_cash: float,
+        live_standings: Optional[Dict[str, Any]] = None,
+        df_calendar: Optional[pd.DataFrame] = None,
     ) -> Dict[str, Any]:
-        """Builds causal league standings context (`rank`, `gap_to_leader`, `rounds_settled`) from warehouse."""
+        """Builds causal league standings context (`rank`, `gap_to_leader`, `rounds_settled`) from warehouse + live API fallback."""
         sq_val = float(pd.to_numeric(squad_df["precio"], errors="coerce").fillna(0).sum()) if not squad_df.empty else 0.0
         my_nw = float(current_cash) + sq_val
         standings: Dict[str, float] = {}
+        j_nums: Set[int] = set()
         rounds_settled = 0
         try:
             import sqlite3
             with sqlite3.connect(self.db_path) as conn:
                 df_pr = pd.read_sql("SELECT Jornada, Manager, Puntos FROM Primas_Jornadas", conn)
             if not df_pr.empty:
-                j_nums = set()
                 for _, r in df_pr.iterrows():
                     dig = "".join(c for c in str(r.get("Jornada", "")) if c.isdigit())
                     if dig:
@@ -376,6 +458,31 @@ class AutopilotRunner:
         except Exception:
             pass
 
+        if not standings and isinstance(live_standings, dict) and live_standings.get("total_managers"):
+            # Live API fallback: NEVER stay blind in EARLY_SEASON_CALIBRATION if Primas_Jornadas is temporarily absent!
+            est_rounds = 0
+            if df_calendar is not None and not df_calendar.empty and "estado_jornada" in df_calendar.columns:
+                try:
+                    fin = df_calendar[df_calendar["estado_jornada"].astype(str).str.lower() == "finished"]
+                    if "jornada_num" in fin.columns:
+                        est_rounds = int(pd.to_numeric(fin["jornada_num"], errors="coerce").dropna().nunique())
+                except Exception:
+                    est_rounds = 0
+            if est_rounds == 0 and float(live_standings.get("leader_points") or 0) > 0:
+                est_rounds = max(1, int(round(float(live_standings["leader_points"]) / 50.0)))
+            return {
+                "my_rank": int(live_standings.get("my_rank") or 1),
+                "total_managers": int(live_standings.get("total_managers") or 15),
+                "my_points": round(float(live_standings.get("my_points") or 0.0), 1),
+                "leader_points": round(float(live_standings.get("leader_points") or 0.0), 1),
+                "second_points": round(float(live_standings.get("second_points") or 0.0), 1),
+                "podium_points": round(float(live_standings.get("podium_points") or 0.0), 1),
+                "rounds_settled": int(est_rounds),
+                "settled_jornadas": sorted(j_nums),
+                "my_net_worth": round(my_nw, 0),
+                "leader_net_worth": round(float(live_standings.get("leader_team_value") or my_nw), 0),
+            }
+
         if not standings:
             return {
                 "my_rank": 1,
@@ -385,6 +492,7 @@ class AutopilotRunner:
                 "second_points": 0.0,
                 "podium_points": 0.0,
                 "rounds_settled": rounds_settled,
+                "settled_jornadas": sorted(j_nums),
                 "my_net_worth": my_nw,
                 "leader_net_worth": my_nw,
             }
@@ -410,6 +518,7 @@ class AutopilotRunner:
             "second_points": round(float(second_pts), 1),
             "podium_points": round(float(podium_pts), 1),
             "rounds_settled": int(rounds_settled),
+            "settled_jornadas": sorted(j_nums),
             "my_net_worth": round(my_nw, 0),
             "leader_net_worth": round(leader_nw, 0),
         }
@@ -543,6 +652,7 @@ class AutopilotRunner:
             causal_standings_ctx=causal_standings_ctx,
             llm_overrides=supervisor_res.get("overrides"),
             compute_pre_close_ladders=(self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT")),
+            pending_round_bonus_eur=float(ctx.get("pending_round_bonus_eur") or 0.0),
         )
 
         # 4. Guardrails v3 Validation
@@ -896,12 +1006,32 @@ class AutopilotRunner:
                 else:
                     bids_to_execute_now = list(approved_plan.get("market_bids") or [])
 
+                rival_cooldowns = self.memory.get_rival_bid_cooldowns(today_iso=str(ctx.get("date") or "")[:10])
                 for b in bids_to_execute_now:
                     try:
                         b_pid = int(b["player_id"])
                         b_amt = int(b["amount"])
                         if b_pid in acquired_pids_now:
                             continue
+                        seller_name = str(b.get("seller", "Mercado"))
+                        if seller_name not in ("Mercado", "Libre", "", "None"):
+                            cd_key = f"{b_pid}:{seller_name.strip().lower()}"
+                            cd_rec = rival_cooldowns.get(cd_key)
+                            if cd_rec:
+                                prev_cancel_amt = int(cd_rec.get("cancelled_amount") or 0)
+                                ask_now = int(b.get("ask_price") or b_amt)
+                                # Only re-engage before cooldown expires if seller dropped ask price by >= 5%
+                                if prev_cancel_amt <= 0 or ask_now > int(prev_cancel_amt * 0.95):
+                                    execution_results.append({
+                                        "type": "MARKET_BID",
+                                        "target": b["nombre"],
+                                        "res": {
+                                            "status": "SKIPPED_RIVAL_COOLDOWN",
+                                            "seller": seller_name,
+                                            "cooldown_until": cd_rec.get("until"),
+                                        },
+                                    })
+                                    continue
                         prev_bid = remaining_outgoing_by_pid.get(b_pid, 0)
                         if prev_bid > 0 and prev_bid >= int(b_amt * 0.90):
                             execution_results.append({
@@ -921,7 +1051,6 @@ class AutopilotRunner:
                                 },
                             })
                             continue
-                        seller_name = str(b.get("seller", "Mercado"))
                         seller_uid = mgr_id_map.get(seller_name) if seller_name not in ("Mercado", "Libre", "") else None
                         res = market_actions.place_bid(
                             player_id=b_pid,
@@ -1029,11 +1158,13 @@ class AutopilotRunner:
 
         # 6. Persist Cross-Session Strategic Journal Note
         scarcity_s = approved_plan.get("scarcity_summary") or {}
+        pb_eur_note = int(round(float(ctx.get("pending_round_bonus_eur") or 0.0)))
+        pb_tag = f" | PrimaPend=+{pb_eur_note:,}€" if pb_eur_note > 0 else ""
         self.memory.record_strategic_note(
             jornada_objetivo=ctx["target_jornada_num"],
             fase=f"{self.trigger_phase}:{phase_ctx.phase_name}",
             regimen_mercado=f"Libres>=5M:{scarcity_s.get('free_ge_5m', 0)},Libres>=10M:{scarcity_s.get('free_ge_10m', 0)}",
-            plan_deuda_colateral=f"Caja={int(ctx['current_cash']):,}€ | ColateralTop5={int(approved_plan.get('top_k_liquid_collateral', 0)):,}€",
+            plan_deuda_colateral=f"Caja={int(ctx['current_cash']):,}€{pb_tag} | ColateralTop5={int(approved_plan.get('top_k_liquid_collateral', 0)):,}€",
             objetivos_prioritarios=", ".join(b["nombre"] for b in approved_plan.get("market_bids", [])[:3]),
             notas_estrategicas=(
                 f"XI {lineup_info.get('formation')} ({lineup_info.get('expected_points', 0):.1f} xP) | "
@@ -1054,6 +1185,21 @@ class AutopilotRunner:
                 ),
             )
 
+        # Load outcomes executed ~1h ago by the 06:57 PRE_MARKET_CLOSE sniper (so the 08:00 chronicle reports them!)
+        today_close_iso = _now_local().strftime("%Y-%m-%d") if self.use_live_delta else str(ctx.get("date") or "")[:10]
+        pre_close_outcomes_today = [
+            row for row in self.memory.get_staged_bids_for_close_date(today_close_iso)
+            if str(row.get("status") or "").upper() != "ARMED"
+        ]
+        sniper_missed_bids = [
+            row for row in pre_close_outcomes_today
+            if str(row.get("status") or "").upper() == "EXPIRED"
+            and any(
+                kw in str(row.get("execution_detail") or "").lower()
+                for kw in ("sin ejecutar", "expirada", "abortado")
+            )
+        ]
+
         if not self.dry_run:
             arch_id = str(getattr(getattr(self.optimizer, "archetype", None), "archetype_id", None) or StrategySettings.ACTIVE_ARCHETYPE)
             self.memory.ensure_behavior_changelog_seeded(
@@ -1071,15 +1217,28 @@ class AutopilotRunner:
                 pending_all=pending_all,
                 arch_id=arch_id,
             )
+            if sniper_missed_bids:
+                now_dt_m = _now_local()
+                sha_m, _, _ = _resolve_git_version_info()
+                audit_entries.append({
+                    "log_id": f"{now_dt_m.strftime('%Y%m%dT%H%M%S')}_SNIPER_MISSED_ALERT",
+                    "fecha_hora": now_dt_m.strftime("%Y-%m-%d %H:%M:%S"),
+                    "jornada": int(ctx.get("target_jornada_num") or 0),
+                    "fase": f"{self.trigger_phase}:{phase_ctx.phase_name}",
+                    "tipo_evento": "SNIPER_MISSED_ALERT",
+                    "jugador": ", ".join(str(r.get("nombre") or "") for r in sniper_missed_bids[:5]),
+                    "player_id": 0,
+                    "importe_eur": sum(int(r.get("bid_blind") or 0) for r in sniper_missed_bids),
+                    "estado": "ERROR",
+                    "detalle": (
+                        f"ALERTA CRÍTICA: {len(sniper_missed_bids)} puja(s) armadas para {today_close_iso} "
+                        f"caducaron SIN ejecución del Sniper 06:57"
+                    ),
+                    "version_codigo": f"{sha_m} | {arch_id} | {self.mode}",
+                })
             self.memory.record_agent_activity_batch(audit_entries)
 
         league_bulletin = ctx.get("league_bulletin") or {}
-        # Load outcomes executed ~1h ago by the 06:57 PRE_MARKET_CLOSE sniper (so the 08:00 chronicle reports them!)
-        today_close_iso = _now_local().strftime("%Y-%m-%d") if self.use_live_delta else str(ctx.get("date") or "")[:10]
-        pre_close_outcomes_today = [
-            row for row in self.memory.get_staged_bids_for_close_date(today_close_iso)
-            if str(row.get("status") or "").upper() != "ARMED"
-        ]
 
         # 7. Unified Daily Chronicle narrated by a random iconic football personality
         daily_summary_text = ""
@@ -1117,6 +1276,8 @@ class AutopilotRunner:
             "league_bulletin": league_bulletin,
             "staged_pre_close_bids": staged_pre_close_bids,
             "pre_close_outcomes_today": pre_close_outcomes_today,
+            "sniper_missed_bids": sniper_missed_bids,
+            "pending_round_bonus": ctx.get("pending_round_bonus") or {},
             "available_max_bid_initial": int(base_max_bid),
             "available_max_bid_effective": int(max(0.0, live_available_max_bid)),
             "high_value_clause_alerts": high_value_clause_alerts,
@@ -1621,6 +1782,14 @@ class AutopilotRunner:
                     if not isinstance(c_res, dict) or c_res.get("status") != "ERROR":
                         cancelled_outgoing_ids.add(ob_oid)
                         freed_credit_eur += float(ob_amt)
+                        if not self.dry_run:
+                            self.memory.record_rival_bid_cooldown(
+                                player_id=int(ob.get("player_id") or 0),
+                                seller_name=str(ob.get("to_name") or ""),
+                                cancelled_amount_eur=ob_amt,
+                                today_iso=str(ctx.get("date") or "")[:10],
+                                cooldown_days=4,
+                            )
                     execution_results.append({
                         "type": "RIVAL_BID_CANCEL",
                         "target": ob["nombre"],

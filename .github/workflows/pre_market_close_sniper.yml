@@ -1,12 +1,16 @@
 name: Pre-Market-Close Bid Sniper (06:57 Madrid)
 
 on:
-  # 1. Disparador externo exacto desde Cron-job.org (POST /dispatches)
-  #    Recomendado: 06:46 Europe/Madrid (y respaldo opcional 06:52 Europe/Madrid).
-  #    Se adapta automáticamente al cambio de hora verano/invierno (CET/CEST).
+  # 1. Respaldo nativo en GitHub Actions (cobreix horari d'estiu CEST 04:25 UTC i hivern CET 05:25 UTC = 06:25 Madrid).
+  #    Idempotent amb Cron-job.org: si ja s'ha disparat o està fora de finestra (>75m), surt netament en ~2s.
+  schedule:
+    - cron: '25 4 * * *'
+    - cron: '25 5 * * *'
+  # 2. Disparador externo exacto desde Cron-job.org (POST /dispatches)
+  #    Recomendado: 06:40 Europe/Madrid (amb fallback automàtic del schedule de GitHub).
   repository_dispatch:
     types: [pre-market-close, run-pre-market-close]
-  # 2. Botón manual desde GitHub Actions (ideal para pruebas DRY_RUN)
+  # 3. Botón manual desde GitHub Actions (ideal para pruebas DRY_RUN)
   workflow_dispatch:
     inputs:
       autopilot_mode:
@@ -43,7 +47,7 @@ permissions:
 jobs:
   pre-market-close-sniper:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 55
 
     env:
       PYTHONUNBUFFERED: "1"
@@ -86,10 +90,23 @@ jobs:
       - name: 📦 Install Dependencies
         run: pip install -r requirements.txt
 
-      - name: ☁️ Hydrate Lightweight Memory & Pujas_Recamara (~2s)
+      - name: ☁️ Hydrate Lightweight Memory & Pujas_Recamara (with retries)
         run: |
-          if [ -n "$GOOGLE_SHEET_ID" ] && [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON" ]; then
-            python -u -m src.tools.data_extraction.sync_local --memory-only --no-api || true
+          if [ -n "$GOOGLE_SHEET_ID" ] && { [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON" ] || [ -n "$GOOGLE_SERVICE_ACCOUNT_FILE" ]; }; then
+            ok=0
+            for i in 1 2 3; do
+              if python -u -m src.tools.data_extraction.sync_local --memory-only --no-api; then
+                ok=1
+                break
+              fi
+              echo "⚠️ Intento $i fallido hidratando Pujas_Recamara; reintentando en 5s..."
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "❌ Error crítico: no se pudo hidratar Pujas_Recamara tras 3 intentos."
+              python -u -c "from src.tools.notifications.notifier import NotificationHub; NotificationHub().dispatch_pre_close_report({'close_date': '', 'dry_run': False, 'error': 'Fallo hidratando Pujas_Recamara desde Google Sheets tras 3 reintentos', 'outcomes': []})" || true
+              exit 1
+            fi
           fi
 
       - name: 🛡️ Check Idempotency & Chamber Status

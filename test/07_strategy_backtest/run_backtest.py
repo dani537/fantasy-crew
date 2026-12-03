@@ -79,6 +79,7 @@ def main() -> None:
         "h1_avg_free_players_ge_5m",
         "h2_avg_free_players_ge_5m",
     ]
+    reg_cols = [c for c in reg_cols if c in res["regime_split_df"].columns]
     print(res["regime_split_df"][reg_cols].to_string(index=False))
 
     print("\n=== TOP 12 CLASIFICACIÓN GENERAL SIMULADA (J1-J10 + J11 EN VIVO) ===")

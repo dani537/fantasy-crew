@@ -118,10 +118,15 @@ class LeagueRulesEngine:
     lineup_striker: bool = False
     lineup_coach: bool = False
     bonus_per_point_eur: int = 50_000
+    bonus_fixed_eur: int = 0
     bonus_ideal_lineup_eur: int = 250_000
     bonus_game_mvp_eur: int = 100_000
     bonus_round_mvp_eur: int = 500_000
     bonus_clean_sheet_eur: int = 0
+    bonus_allow_negative: bool = False
+    bonus_round_points_position: List[Tuple[int, int]] = field(default_factory=list)
+    bonus_round_position: List[Tuple[int, int]] = field(default_factory=list)
+    split_round_mode: str = "recalculation"
 
     @classmethod
     def from_api_payload(cls, league_data: Dict[str, Any], apply_env_overrides: bool = True) -> "LeagueRulesEngine":
@@ -185,6 +190,17 @@ class LeagueRulesEngine:
         imm_setting = float(settings.get("immediateSales", 50) or 50)
         imm_pct = imm_setting / 100.0 if imm_setting > 1.0 else imm_setting
 
+        def _parse_pos_bonus(raw_tbl: Any) -> List[Tuple[int, int]]:
+            parsed: List[Tuple[int, int]] = []
+            if isinstance(raw_tbl, list):
+                for item in raw_tbl:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        try:
+                            parsed.append((int(item[0]), int(round(float(item[1])))))
+                        except (TypeError, ValueError):
+                            continue
+            return parsed
+
         engine = cls(
             league_id=lid,
             league_name=lname,
@@ -210,10 +226,15 @@ class LeagueRulesEngine:
             lineup_striker=bool(settings.get("lineupStriker", False)),
             lineup_coach=bool(settings.get("lineupCoach", False)),
             bonus_per_point_eur=int(settings.get("bonusPoint", 50_000) or 0),
+            bonus_fixed_eur=int(settings.get("bonusFixed", 0) or 0),
             bonus_ideal_lineup_eur=int(settings.get("bonusIdealLineup", 250_000) or 0),
             bonus_game_mvp_eur=int(settings.get("bonusGameMVP", 100_000) or 0),
             bonus_round_mvp_eur=int(settings.get("bonusRoundMVP", 500_000) or 0),
             bonus_clean_sheet_eur=int(settings.get("bonusCleanSheet", 0) or 0),
+            bonus_allow_negative=bool(settings.get("bonusAllowNegative", False)),
+            bonus_round_points_position=_parse_pos_bonus(settings.get("bonusRoundPointsPosition")),
+            bonus_round_position=_parse_pos_bonus(settings.get("bonusRoundPosition")),
+            split_round_mode=str(settings.get("splitRound", "recalculation") or "recalculation"),
         )
 
         if apply_env_overrides:
@@ -297,6 +318,244 @@ class LeagueRulesEngine:
         """Convenience wrapper resolving `RoundPhaseContext` with optional `now_ts` (defaults to Europe/Madrid now)."""
         eff_now = pd.Timestamp(now_ts) if now_ts is not None else pd.Timestamp.now(tz="Europe/Madrid")
         return self.compute_round_phase(now_ts=eff_now, df_calendar=df_calendar)
+
+    def compute_round_bonus_eur(self, points: float, round_rank: int = 0) -> int:
+        """
+        Computes exact Biwenger round payout (excluding speculative MVP/Ideal-XI bonuses) from league settings:
+          `pts_eff * bonusPoint + bonusFixed + bonusRoundPointsPosition(rank) * pts_eff + bonusRoundPosition(rank)`.
+        """
+        pts_eff = float(points) if self.bonus_allow_negative else max(0.0, float(points))
+        total = pts_eff * float(self.bonus_per_point_eur) + float(self.bonus_fixed_eur)
+        rk = int(round_rank or 0)
+        if rk > 0 and self.bonus_round_points_position:
+            pos_pts_map = dict(self.bonus_round_points_position)
+            if rk in pos_pts_map:
+                total += pts_eff * float(pos_pts_map[rk])
+        if rk > 0 and self.bonus_round_position:
+            pos_fix_map = dict(self.bonus_round_position)
+            if rk in pos_fix_map:
+                total += float(pos_fix_map[rk])
+        return max(0, int(round(total)))
+
+    def find_unsettled_complete_round(
+        self,
+        now_ts: pd.Timestamp,
+        df_calendar: pd.DataFrame,
+        phase_ctx: RoundPhaseContext,
+        settled_jornadas: Optional[set] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Detects if a recent COMPLETE (non-split, >= 8 primary-window matches) round has already started,
+        is NOT yet settled in `Primas_Jornadas`, and is scheduled to pay out strictly BEFORE `next_kickoff_ts`.
+        """
+        if df_calendar is None or df_calendar.empty:
+            return None
+        ts = pd.Timestamp(now_ts)
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("Europe/Madrid").tz_localize(None)
+        settled = {int(j) for j in (settled_jornadas or set())}
+
+        cal = df_calendar.copy()
+        if "jornada_num_int" in cal.columns:
+            cal["_jn"] = pd.to_numeric(cal["jornada_num_int"], errors="coerce").fillna(-1).astype(int)
+        elif "jornada_num" in cal.columns:
+            cal["_jn"] = pd.to_numeric(cal["jornada_num"], errors="coerce").fillna(-1).astype(int)
+        elif "jornada" in cal.columns:
+            cal["_jn"] = cal["jornada"].astype(str).str.extract(r"(\d+)", expand=False).pipe(pd.to_numeric, errors="coerce").fillna(-1).astype(int)
+        else:
+            return None
+
+        if "part_int" in cal.columns:
+            cal["_part"] = pd.to_numeric(cal["part_int"], errors="coerce").fillna(1).astype(int)
+        elif "part" in cal.columns:
+            cal["_part"] = pd.to_numeric(cal["part"], errors="coerce").fillna(1).astype(int)
+        else:
+            cal["_part"] = 1
+
+        cal_prim = cal[(cal["_jn"] > 0) & (cal["_part"] == 1)].copy()
+        if cal_prim.empty:
+            return None
+
+        if "match_id" in cal_prim.columns or "round_id" in cal_prim.columns:
+            cal_prim["_dt"] = (
+                pd.to_datetime(cal_prim["fecha_hora"].astype(str).str[:19], errors="coerce", utc=True)
+                .dt.tz_convert("Europe/Madrid")
+                .dt.tz_localize(None)
+            )
+        else:
+            cal_prim["_dt"] = pd.to_datetime(cal_prim["fecha_hora"].astype(str).str[:19], errors="coerce")
+        cal_prim = cal_prim.dropna(subset=["_dt"])
+
+        candidates: List[Dict[str, Any]] = []
+        for jn, grp in cal_prim.groupby("_jn"):
+            jn_i = int(jn)
+            if jn_i in settled:
+                continue
+            first_ko = grp["_dt"].min()
+            if first_ko >= ts:
+                continue
+            in_window = grp[grp["_dt"] <= first_ko + pd.Timedelta(days=5)]
+            n_matches = len(in_window)
+            # Split-round protection (e.g. Supercopa-advanced J23 part 1 only has 2 matches and does NOT pay out next day)
+            if n_matches < 8:
+                continue
+            last_ko = in_window["_dt"].max()
+            round_end = last_ko + pd.Timedelta(hours=2, minutes=30)
+            # Biwenger pays round bonuses ~16:00-17:00 Madrid on the calendar day after the last match
+            expected_payout_ts = max(
+                round_end + pd.Timedelta(hours=12),
+                last_ko.normalize() + pd.Timedelta(days=1, hours=17),
+            )
+            # Ignore stale rounds from weeks ago or rounds whose payout arrives too close to / after next kickoff
+            if ts > expected_payout_ts + pd.Timedelta(hours=12):
+                continue
+            if expected_payout_ts > phase_ctx.next_kickoff_ts - pd.Timedelta(hours=4):
+                continue
+            n_finished = int((in_window["_dt"] + pd.Timedelta(hours=2, minutes=30) <= ts).sum())
+            rid_vals = pd.to_numeric(in_window["round_id"], errors="coerce").dropna() if "round_id" in in_window.columns else pd.Series(dtype=float)
+            round_id = int(rid_vals.iloc[0]) if not rid_vals.empty else 0
+            candidates.append({
+                "jornada_num": jn_i,
+                "round_id": round_id,
+                "first_ko": first_ko,
+                "last_ko": last_ko,
+                "round_end": round_end,
+                "expected_payout_ts": expected_payout_ts,
+                "n_matches": n_matches,
+                "n_finished": n_finished,
+                "all_matches_finished": bool(n_finished >= n_matches),
+            })
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda c: c["first_ko"], reverse=True)
+        return candidates[0]
+
+    def estimate_pending_round_bonus(
+        self,
+        now_ts: pd.Timestamp,
+        df_calendar: pd.DataFrame,
+        phase_ctx: RoundPhaseContext,
+        settled_jornadas: Optional[set] = None,
+        live_round_info: Optional[Dict[str, Any]] = None,
+        df_reports_past: Optional[pd.DataFrame] = None,
+        locked_lineup_ids: Optional[List[int]] = None,
+        locked_lineup_solvent: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Conservatively estimates the pending cash bonus from an active or just-finished complete round
+        whose payout arrives BEFORE `phase_ctx.next_kickoff_ts`.
+
+        Hard safety invariant:
+          - Returns `0 €` whenever `phase_ctx.must_be_solvent_now` is True (kickoff day ONLY counts cash in bank!).
+          - Returns `0 €` for split/partial rounds (<8 matches) or if lineup did not count (negative balance at KO).
+          - Applies a 90% haircut once all matches are finished, and a 75% haircut (base points only, 0 MVP/rank optimism)
+            while the round is still in progress.
+        """
+        empty = {
+            "jornada_num": 0,
+            "round_id": 0,
+            "raw_bonus_eur": 0,
+            "conservative_bonus_eur": 0,
+            "points_scored": 0.0,
+            "round_rank": 0,
+            "all_matches_finished": False,
+            "expected_payout_ts": None,
+            "status_label": "",
+            "reason": "NONE",
+        }
+        if phase_ctx.must_be_solvent_now:
+            empty["reason"] = "KICKOFF_DAY_CASH_ONLY"
+            return empty
+        if not locked_lineup_solvent:
+            empty["reason"] = "INSOLVENT_IN_ROUND"
+            return empty
+
+        cand = self.find_unsettled_complete_round(
+            now_ts=now_ts,
+            df_calendar=df_calendar,
+            phase_ctx=phase_ctx,
+            settled_jornadas=settled_jornadas,
+        )
+        if cand is None:
+            return empty
+
+        jn = int(cand["jornada_num"])
+        all_done = bool(cand["all_matches_finished"])
+        pts_scored = 0.0
+        round_rank = 0
+        remaining_xi = 0
+        have_signal = False
+
+        # Priority 1: Direct live Biwenger `/rounds/league/{rid}` payload
+        if isinstance(live_round_info, dict) and int(live_round_info.get("jornada_num") or jn) == jn:
+            if live_round_info.get("lineup_counts") is False:
+                empty["jornada_num"] = jn
+                empty["reason"] = "LINEUP_NOT_COUNTING"
+                return empty
+            if live_round_info.get("my_round_points") is not None:
+                pts_scored = float(live_round_info["my_round_points"])
+                round_rank = int(live_round_info.get("my_round_rank") or 0)
+                have_signal = True
+
+        # Priority 2: Causal finished match reports + locked XI IDs
+        xi_ids = [
+            int(p) for p in (
+                (live_round_info or {}).get("lineup_player_ids")
+                or locked_lineup_ids
+                or []
+            )
+            if int(p or 0) > 0
+        ]
+        if (not have_signal or not all_done) and df_reports_past is not None and not df_reports_past.empty and xi_ids:
+            rep = df_reports_past
+            jn_col = "jornada_num" if "jornada_num" in rep.columns else None
+            if jn_col:
+                rep_j = rep[pd.to_numeric(rep[jn_col], errors="coerce") == jn]
+                if not rep_j.empty:
+                    rep_xi = rep_j[pd.to_numeric(rep_j["player_id"], errors="coerce").isin(xi_ids)]
+                    pts_col = "puntos_biwenger" if "puntos_biwenger" in rep_xi.columns else ("puntos" if "puntos" in rep_xi.columns else None)
+                    if pts_col:
+                        scored_pids = set(pd.to_numeric(rep_xi["player_id"], errors="coerce").dropna().astype(int).tolist())
+                        if not have_signal:
+                            pts_scored = float(pd.to_numeric(rep_xi[pts_col], errors="coerce").fillna(0).sum())
+                            have_signal = True
+                        remaining_xi = max(0, len(xi_ids) - len(scored_pids))
+                    else:
+                        remaining_xi = max(0, int(round(len(xi_ids) * (1.0 - cand["n_finished"] / max(1, cand["n_matches"])))))
+                else:
+                    remaining_xi = len(xi_ids)
+
+        if not all_done and remaining_xi == 0 and cand["n_finished"] < cand["n_matches"]:
+            frac_rem = max(0.0, 1.0 - (cand["n_finished"] / max(1, cand["n_matches"])))
+            remaining_xi = int(round(11 * frac_rem))
+
+        if all_done:
+            if not have_signal:
+                # Round finished but neither live API nor reports available yet -> ultra-conservative floor (28 pts)
+                pts_scored = 28.0
+            raw_bonus = self.compute_round_bonus_eur(points=pts_scored, round_rank=round_rank)
+            cons_bonus = int(round(raw_bonus * 0.90, -3))
+            lbl = f"J{jn} finalizada ({int(round(pts_scored))} pts, 90% conserv.)"
+        else:
+            # Mid-round: confirmed points so far + 2.0 pts conservative floor per unplayed starter, base pts bonus only, 75% haircut
+            est_pts = max(0.0, pts_scored) + float(remaining_xi) * 2.0
+            raw_bonus = self.compute_round_bonus_eur(points=est_pts, round_rank=0)
+            cons_bonus = int(round(raw_bonus * 0.75, -3))
+            lbl = f"J{jn} en curso ({cand['n_finished']}/{cand['n_matches']} part., 75% conserv.)"
+
+        return {
+            "jornada_num": jn,
+            "round_id": int(cand["round_id"]),
+            "raw_bonus_eur": int(raw_bonus),
+            "conservative_bonus_eur": max(0, int(cons_bonus)),
+            "points_scored": round(pts_scored, 1),
+            "round_rank": int(round_rank),
+            "all_matches_finished": all_done,
+            "expected_payout_ts": cand["expected_payout_ts"].strftime("%Y-%m-%d %H:%M:%S"),
+            "status_label": lbl,
+            "reason": "PENDING_ROUND_BONUS",
+        }
 
     def cash_required_for_clause_increase(self, desired_clause_delta_eur: float) -> int:
         """Exact EUR cash required to raise a player's clause by `desired_clause_delta_eur`."""

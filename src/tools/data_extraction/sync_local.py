@@ -45,6 +45,8 @@ MEMORY_TAB_PKS: Dict[str, List[str]] = {
     "Eventos_Jornada": ["event_key"],
     "Bitacora_Agente": ["log_id"],
     "Historial_Cambios_Agente": ["version_id"],
+    "Primas_Jornadas": ["Jornada", "User ID"],
+    "Movimientos": ["id_unico"],
 }
 
 PULSE_LIGHT_TAB_PKS: Dict[str, List[str]] = {
@@ -56,11 +58,32 @@ PULSE_LIGHT_TAB_PKS: Dict[str, List[str]] = {
     "Eventos_Jornada": ["event_key"],
     "Bitacora_Agente": ["log_id"],
     "Historial_Cambios_Agente": ["version_id"],
+    "Primas_Jornadas": ["Jornada", "User ID"],
+    "Movimientos": ["id_unico"],
 }
 
 
+import re
+
+_STRING_LIST_COLS = frozenset({
+    "racha_fitness",
+    "plantilla_ids",
+    "titulares_ids",
+    "titulares_nombres",
+    "banquillo_ids",
+    "banquillo_nombres",
+    "objetivos_prioritarios",
+    "context_json",
+    "payload_json",
+    "notas_estrategicas",
+    "detalle",
+    "tesis_resumen",
+})
+_ES_DECIMAL_RE = re.compile(r"^-?\d+,\d+$")
+
+
 def _values_to_typed_df(values: List[List[Any]]) -> pd.DataFrame:
-    """Converts raw gspread string matrix to a pandas DataFrame with clean CSV-equivalent type inference."""
+    """Converts raw gspread string matrix to a pandas DataFrame with clean CSV-equivalent type inference & Spanish decimal normalization."""
     if not values or len(values) < 2:
         return pd.DataFrame(columns=values[0] if values else [])
     headers = [str(h).strip() for h in values[0]]
@@ -70,6 +93,11 @@ def _values_to_typed_df(values: List[List[Any]]) -> pd.DataFrame:
         if not any(str(c).strip() for c in row):
             continue
         padded = list(row[:n_cols]) + [""] * max(0, n_cols - len(row))
+        for j, col_name in enumerate(headers):
+            if col_name not in _STRING_LIST_COLS:
+                sv = str(padded[j]).strip()
+                if _ES_DECIMAL_RE.match(sv):
+                    padded[j] = sv.replace(",", ".")
         normalized_rows.append(padded)
     if not normalized_rows:
         return pd.DataFrame(columns=headers)

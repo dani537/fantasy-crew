@@ -35,7 +35,8 @@ from src.utils.instructions import get_instructions_for_recipient
 
 DIRECTIVES_JSON_PATH = "./data/autopilot/user_directives.json"
 NARRATOR_HISTORY_ENTRY_ID = "DAILY_NARRATOR_HISTORY"
-INTERNAL_MEMORY_ENTRY_IDS = ("STRATEGIC_SUPERVISOR_STATE", NARRATOR_HISTORY_ENTRY_ID)
+RIVAL_COOLDOWN_ENTRY_ID = "RIVAL_BID_COOLDOWNS"
+INTERNAL_MEMORY_ENTRY_IDS = ("STRATEGIC_SUPERVISOR_STATE", NARRATOR_HISTORY_ENTRY_ID, RIVAL_COOLDOWN_ENTRY_ID)
 
 # Generic architectural & behavioral changelog (zero personal IDs; explains why agent decisions shifted across the season)
 AGENT_BEHAVIOR_CHANGELOG: List[Dict[str, str]] = [
@@ -1674,6 +1675,12 @@ class StrategyMemoryLedger:
             self._sync_table_to_sheets("Pujas_Recamara", "close_date DESC, priority_rank ASC", limit=200)
 
         for r in rows:
+            for fk in ("xp_best", "delta_xp_xi"):
+                if fk in r and isinstance(r[fk], str) and "," in r[fk]:
+                    try:
+                        r[fk] = float(r[fk].replace(",", "."))
+                    except ValueError:
+                        pass
             try:
                 r["context"] = json.loads(r.get("context_json") or "{}") if isinstance(r.get("context_json"), str) else {}
             except Exception:
@@ -1695,6 +1702,12 @@ class StrategyMemoryLedger:
         finally:
             self._close_if_disk(conn)
         for r in rows:
+            for fk in ("xp_best", "delta_xp_xi"):
+                if fk in r and isinstance(r[fk], str) and "," in r[fk]:
+                    try:
+                        r[fk] = float(r[fk].replace(",", "."))
+                    except ValueError:
+                        pass
             try:
                 r["context"] = json.loads(r.get("context_json") or "{}") if isinstance(r.get("context_json"), str) else {}
             except Exception:
@@ -1742,3 +1755,76 @@ class StrategyMemoryLedger:
         if should_sync and updated > 0:
             self._sync_table_to_sheets("Pujas_Recamara", "close_date DESC, priority_rank ASC", limit=200)
         return updated
+
+    # ------------------------------------------------------------------ #
+    # 8. Stale Rival-Bid Cooldown Ledger (`RIVAL_BID_COOLDOWNS`)
+    # ------------------------------------------------------------------ #
+    def get_rival_bid_cooldowns(self, today_iso: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+        """Returns active stale-cancelled rival bid cooldowns keyed by `f'{player_id}:{seller_lower}'`."""
+        ref_d = str(today_iso or _now_local().strftime("%Y-%m-%d"))[:10]
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT notas_estrategicas FROM Memoria_Estrategica WHERE entry_id = ? LIMIT 1",
+                (RIVAL_COOLDOWN_ENTRY_ID,),
+            ).fetchone()
+            if not row or not row[0]:
+                return {}
+            data = json.loads(str(row[0]))
+            if not isinstance(data, dict):
+                return {}
+            return {
+                str(k): v
+                for k, v in data.items()
+                if isinstance(v, dict) and str(v.get("until") or "") >= ref_d
+            }
+        except Exception:
+            return {}
+        finally:
+            self._close_if_disk(conn)
+
+    def record_rival_bid_cooldown(
+        self,
+        player_id: int,
+        seller_name: str,
+        cancelled_amount_eur: int,
+        today_iso: Optional[str] = None,
+        cooldown_days: int = 4,
+    ) -> None:
+        """Persists a cooldown after cancelling an unanswered stale rival offer so we don't re-bid the same day."""
+        pid = int(player_id or 0)
+        sel = str(seller_name or "").strip().lower()
+        if pid <= 0 or not sel:
+            return
+        ref_dt = datetime.date.fromisoformat(str(today_iso or _now_local().strftime("%Y-%m-%d"))[:10])
+        until_iso = (ref_dt + datetime.timedelta(days=max(1, int(cooldown_days)))).isoformat()
+        active = self.get_rival_bid_cooldowns(today_iso=ref_dt.isoformat())
+        active[f"{pid}:{sel}"] = {
+            "player_id": pid,
+            "seller": sel,
+            "cancelled_amount": int(cancelled_amount_eur or 0),
+            "until": until_iso,
+        }
+        now_s = _now_local().strftime("%Y-%m-%d %H:%M:%S")
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO Memoria_Estrategica (
+                    entry_id, ts, jornada_objetivo, fase, regimen_mercado,
+                    plan_deuda_colateral, objetivos_prioritarios, notas_estrategicas, origen
+                ) VALUES (?, ?, 0, 'RIVAL_COOLDOWN', '', ?, ?, ?, 'AUTOPILOT_COOLDOWN')
+                """,
+                (
+                    RIVAL_COOLDOWN_ENTRY_ID,
+                    now_s,
+                    ref_dt.isoformat(),
+                    ",".join(sorted(active.keys()))[:240],
+                    json.dumps(active, ensure_ascii=False),
+                ),
+            )
+            conn.commit()
+        finally:
+            self._close_if_disk(conn)
+        if self.sync_sheets:
+            self._sync_table_to_sheets("Memoria_Estrategica", "ts DESC", limit=200)

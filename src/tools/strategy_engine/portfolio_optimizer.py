@@ -390,6 +390,9 @@ class PortfolioOptimizer:
         force_sell_ids: Optional[Set[int]] = None,
         max_slots: Optional[int] = None,
         is_in_round_active: bool = False,
+        xp_by_pid: Optional[Dict[int, float]] = None,
+        core_xi_ids: Optional[Set[int]] = None,
+        fit_count: int = 15,
     ) -> List[Dict[str, Any]]:
         """
         Selects at most `K = rules.market_max_user_sales` (e.g., 5) players to list on the market:
@@ -430,6 +433,7 @@ class PortfolioOptimizer:
             # Collateral efficiency: liquid cash provided per unit of structural role importance
             role_penalty = 0.0 if role in ("SPECULATIVE_FLIP", "BENCH_PATCH") else 1.0
             collateral_score = (price * 0.955) / (1.0 + 2.5 * role_penalty)
+            xp_h_val = float((xp_by_pid or {}).get(pid, 3.5))
 
             ask_target = int(round(price * 1.05, -4))
             entry = {
@@ -441,6 +445,7 @@ class PortfolioOptimizer:
                 "want_sell": want_sell,
                 "option_score": option_score,
                 "collateral_score": collateral_score,
+                "xp_healthy": xp_h_val,
                 "conservative_proceeds": price * 0.955,
             }
             if role == "FRANCHISE_CORE" and pid not in forced:
@@ -481,13 +486,19 @@ class PortfolioOptimizer:
                 max_all_k = sum(sorted([c["conservative_proceeds"] for c in pool], reverse=True)[:k_limit])
                 eff_target = min(target_collateral, max_all_k)
 
+            # Smart collateral ordering:
+            # 1) Never expose FRANCHISE_CORE unless mathematically required;
+            # 2) Exhaust SPECULATIVE_FLIP / BENCH_PATCH / want_sell first (highest liquidity first);
+            # 3) Among STRUCTURAL_STARTERs, minimize sporting disruption (lowest xp_healthy & lowest VM first)
+            #    while feasibility lookahead below ensures the chosen subset still covers `need_rem` within `k_limit`!
             rem_pool = sorted(
                 pool,
                 key=lambda x: (
                     x["role"] != "FRANCHISE_CORE",
                     x["role"] in ("SPECULATIVE_FLIP", "BENCH_PATCH") or x["want_sell"],
                     x["want_sell"],
-                    x["collateral_score"],
+                    x["collateral_score"] if (x["role"] in ("SPECULATIVE_FLIP", "BENCH_PATCH") or x["want_sell"]) else -x["xp_healthy"],
+                    -x["market_price"] if x["role"] == "STRUCTURAL_STARTER" else x["collateral_score"],
                 ),
                 reverse=True,
             )
@@ -555,9 +566,16 @@ class PortfolioOptimizer:
             covered_collateral += c["conservative_proceeds"]
 
         # Priority 3: Fill remaining slots up to K with highest option-harvest flips/bench assets
+        # In thin squads (`fit_count <= 12`), avoid exposing active starting-XI pieces (`core_xi_ids`) just for option harvest.
         if len(selected) < k_limit:
+            xi_protect = set(core_xi_ids or set()) if int(fit_count) <= 12 else set()
             flip_pool = sorted(
-                [c for c in candidates if c["player_id"] not in selected_pids and c["role"] != "STRUCTURAL_STARTER"],
+                [
+                    c for c in candidates
+                    if c["player_id"] not in selected_pids
+                    and c["role"] != "STRUCTURAL_STARTER"
+                    and c["player_id"] not in xi_protect
+                ],
                 key=lambda x: x["option_score"],
                 reverse=True,
             )
@@ -611,6 +629,7 @@ class PortfolioOptimizer:
         causal_standings_ctx: Optional[Dict[str, Any]] = None,
         llm_overrides: Optional[Dict[str, Any]] = None,
         compute_pre_close_ladders: bool = False,
+        pending_round_bonus_eur: float = 0.0,
     ) -> Dict[str, Any]:
         """
         Full daily autonomous decision cycle:
@@ -643,6 +662,10 @@ class PortfolioOptimizer:
             else:
                 lock_days = int(np.ceil(self.rules.clause_disabled_hours / 24.0))
                 eff_clauses_open = (not is_kickoff_day) and (eff_days_to_kickoff >= lock_days)
+
+        # Pending round bonus ONLY applies when NOT on kickoff day (`must_be_solvent == False`);
+        # on kickoff day itself ONLY actual bank balance counts so we NEVER risk a 0-point round!
+        eff_pending_bonus = 0.0 if must_be_solvent else max(0.0, float(pending_round_bonus_eur or 0.0))
 
         sq = squad_df.copy() if (squad_df is not None and not squad_df.empty) else pd.DataFrame()
         if not sq.empty:
@@ -837,6 +860,7 @@ class PortfolioOptimizer:
                     in_current_xi=(pid in core_xi_ids),
                     rep_profile=rep_prof,
                     is_untouchable=(pid in untouchables),
+                    squad_size=len(sq),
                 )
                 role_by_pid[pid] = role
 
@@ -963,9 +987,26 @@ class PortfolioOptimizer:
                 for ln in LINES
             }
 
-            for pid, pos_s, nom_s, est_s, pr_raw, sub_raw, acq_s, pc_raw in zip(
-                sq_pids, sq_pos, sq_nom, sq_est, sq_pr, sq_sub, sq_acq, sq_pc
-            ):
+            # Sort routine-sale candidates deterministically by role priority:
+            # forced sells -> BENCH_PATCH -> SPECULATIVE_FLIP -> STRUCTURAL_STARTER -> FRANCHISE_CORE (lowest xP first).
+            # This guarantees cheap non-core offers clear temporary debt BEFORE evaluating any starter!
+            _role_sale_order = {
+                "BENCH_PATCH": 0,
+                "SPECULATIVE_FLIP": 1,
+                "STRUCTURAL_STARTER": 2,
+                "FRANCHISE_CORE": 3,
+            }
+            routine_rows_ordered = sorted(
+                list(zip(sq_pids, sq_pos, sq_nom, sq_est, sq_pr, sq_sub, sq_acq, sq_pc)),
+                key=lambda tup: (
+                    0 if tup[0] in forced_sells else 1,
+                    _role_sale_order.get(role_by_pid.get(tup[0], "BENCH_PATCH"), 1),
+                    float((xp_idx.get(tup[0]) or {}).get("xp_healthy", 0.0)),
+                    safe_num(tup[4], 0.0),
+                ),
+            )
+
+            for pid, pos_s, nom_s, est_s, pr_raw, sub_raw, acq_s, pc_raw in routine_rows_ordered:
                 if pid in locked_sell or pid in untouchables or pid not in offers:
                     continue
                 offer_amt = float(offers[pid])
@@ -1083,11 +1124,14 @@ class PortfolioOptimizer:
                     if offer_amt >= (npv_res.get("npv_hold_eur", price) - decay_tax) and offer_pct >= -0.025:
                         is_hold_decay_sell = True
 
+                effective_solvency_cash = working_cash + eff_pending_bonus
+
                 # Pre-kickoff (d_ko <= 1) debt relief: proactively realize existing firm offers on non-XI bench/flips
-                # before kickoff morning forces emergency sales out of limited 5-slot offers.
+                # before kickoff morning forces emergency sales out of limited 5-slot offers — ONLY if debt persists
+                # even after counting conservative pending round bonus!
                 is_pre_ko_debt_relief = bool(
                     eff_days_to_kickoff <= 1
-                    and working_cash < -250_000.0
+                    and effective_solvency_cash < -250_000.0
                     and role in ("SPECULATIVE_FLIP", "BENCH_PATCH")
                     and pid not in core_xi_ids
                     and offer_pct >= -0.045
@@ -1095,35 +1139,52 @@ class PortfolioOptimizer:
 
                 min_hold_days = 8 if was_claused_premium else (6 if (role == "STRUCTURAL_STARTER" and not is_severe_crash) else 2)
                 can_proactively_rotate = (not is_avail) or is_depreciating or needs_slot_or_liquidity
-                # Never dump a healthy starting-XI piece during IN_ROUND_ACTIVE (before their match finishes!)
-                # or lock in a realized loss while sitting on >= 2.5M idle cash with open roster slots.
+                # Never dump a healthy starting-XI piece during IN_ROUND_ACTIVE (before their match finishes!),
+                # lock in a realized loss while sitting on idle cash, strip the squad below a safe bench buffer
+                # (12 fit players, or 13 when cash is already abundant and no superior upgrade exists on the board),
+                # or churn a solid starter when effective solvency cash (incl. pending round bonus) is already >= 0!
                 in_round_starter_freeze = bool(
                     is_in_round_active
                     and is_avail
                     and (role == "STRUCTURAL_STARTER" or pid in core_xi_ids)
-                    and working_cash >= 0.0
+                    and effective_solvency_cash >= 0.0
                     and not is_severe_crash
                 )
                 idle_cash_loss_guard = bool(
                     is_avail
                     and role == "STRUCTURAL_STARTER"
-                    and working_cash >= 2_500_000.0
+                    and effective_solvency_cash >= 2_500_000.0
                     and (len(sq_pids) - len(sold_ids) < eff_max_squad - 1)
                     and purchase_p > 0
                     and offer_amt < purchase_p * 0.96
                     and efr_72h > -120_000.0
                     and not is_severe_crash
                 )
+                thin_squad_starter_guard = bool(
+                    is_avail
+                    and role == "STRUCTURAL_STARTER"
+                    and effective_solvency_cash >= 0.0
+                    and not is_severe_crash
+                    and (
+                        fit_count <= 12
+                        or (
+                            fit_count <= 13
+                            and effective_solvency_cash >= 3_000_000.0
+                            and board_best_here < xp_best + 0.75
+                        )
+                    )
+                )
                 starter_churn_guard = not (
                     in_round_starter_freeze
                     or idle_cash_loss_guard
+                    or thin_squad_starter_guard
                     or (
                         is_avail
                         and role == "STRUCTURAL_STARTER"
                         and pid in core_xi_ids
                         and board_best_here < xp_best + 0.70
-                        and efr_72h > -115_000.0
-                        and working_cash >= 0.0
+                        and efr_72h > -120_000.0
+                        and effective_solvency_cash >= 0.0
                     )
                 )
 
@@ -1259,8 +1320,12 @@ class PortfolioOptimizer:
 
         if not can_use_credit or eff_days_to_kickoff <= 1:
             # Overnight bids on d_ko <= 1 settle on kickoff morning (cash >= 0 required),
-            # so avoid taking overnight net debt right before kickoff.
-            safe_acquisition_budget = max(0.0, working_cash - eff_reserve_buf)
+            # so avoid taking overnight net debt right before kickoff (only bank cash + any confirmed
+            # pending round bonus arriving strictly BEFORE kickoff; `eff_pending_bonus` is 0 on KO day).
+            safe_acquisition_budget = min(
+                max_official_credit_bid,
+                max(0.0, working_cash + eff_pending_bonus - eff_reserve_buf),
+            )
             top_k_liquid_collateral = 0.0
             safe_debt_cap = 0.0
         else:
@@ -1268,7 +1333,10 @@ class PortfolioOptimizer:
             base_lev = 0.84 if eff_days_to_kickoff >= 3 else 0.56
             leverage_factor = float(np.clip(base_lev * eff_credit_aggr, 0.44, 0.96))
             safe_debt_cap = top_k_liquid_collateral * leverage_factor
-            safe_acquisition_budget = min(max_official_credit_bid, working_cash + safe_debt_cap - eff_reserve_buf)
+            safe_acquisition_budget = min(
+                max_official_credit_bid,
+                working_cash + eff_pending_bonus + safe_debt_cap - eff_reserve_buf,
+            )
             safe_acquisition_budget = max(0.0, safe_acquisition_budget)
 
         owned_ids = {int(x) for x in final_sq["player_id"].tolist()} if not final_sq.empty else set()
@@ -1606,7 +1674,17 @@ class PortfolioOptimizer:
         for sh in shields:
             sh["requires_human_approval"] = True
 
-        projected_worst_debt = max(0.0, -(post_clause_cash - worst_case_bid_outflow))
+        projected_worst_debt = max(0.0, -(post_clause_cash + eff_pending_bonus - worst_case_bid_outflow))
+        xp_h_map = {
+            int(p): float((xp_idx.get(int(p)) or {}).get("xp_healthy", 3.5))
+            for p in (final_sq["player_id"].tolist() if not final_sq.empty else [])
+        }
+        final_fit_count = sum(
+            1
+            for p in (final_sq["player_id"].tolist() if not final_sq.empty else [])
+            if (xp_idx.get(int(p)) or {}).get("is_available", False)
+        )
+        final_xi_ids = {int(x) for x in (milp_sol.get("lineup_ids") or [])}
         preventive_listings = self.select_top_k_preventive_listings(
             final_sq=final_sq,
             role_by_pid=role_by_pid,
@@ -1618,6 +1696,9 @@ class PortfolioOptimizer:
             force_sell_ids=forced_sells,
             max_slots=self.rules.market_max_user_sales,
             is_in_round_active=is_in_round_active,
+            xp_by_pid=xp_h_map,
+            core_xi_ids=final_xi_ids,
+            fit_count=final_fit_count,
         )
 
         # Build staged pre-close bid chamber payload (primary Computer bids + backup cascade slots)
@@ -1645,9 +1726,34 @@ class PortfolioOptimizer:
                     days_settle_to_ko = max(0, (nxt_ko.normalize() - settle_dt.normalize()).days)
                     is_ko_at_settlement = (days_settle_to_ko == 0)
                 else:
-                    # Settlement occurs AFTER today's kickoff (e.g. Fri morning market settles Sat 07:00)
+                    # Settlement occurs AFTER today's kickoff (e.g. Fri morning -> Sat 07:00, OR Wed midweek J23 -> Thu 07:00 before Fri J15!):
+                    # Look up the ACTUAL next round's kickoff in `df_calendar` instead of hardcoding 5 days!
                     days_settle_to_ko = 5
                     is_ko_at_settlement = False
+                    if df_calendar is not None and not df_calendar.empty:
+                        try:
+                            cal_s = df_calendar.copy()
+                            if "part_int" in cal_s.columns:
+                                cal_s = cal_s[pd.to_numeric(cal_s["part_int"], errors="coerce").fillna(1).astype(int) == 1]
+                            elif "part" in cal_s.columns:
+                                cal_s = cal_s[pd.to_numeric(cal_s["part"], errors="coerce").fillna(1).astype(int) == 1]
+                            if "match_id" in cal_s.columns or "round_id" in cal_s.columns:
+                                dt_s = (
+                                    pd.to_datetime(cal_s["fecha_hora"].astype(str).str[:19], errors="coerce", utc=True)
+                                    .dt.tz_convert("Europe/Madrid")
+                                    .dt.tz_localize(None)
+                                )
+                            else:
+                                dt_s = pd.to_datetime(cal_s["fecha_hora"].astype(str).str[:19], errors="coerce")
+                            fut_dts = dt_s.dropna()
+                            fut_dts = fut_dts[fut_dts > settle_dt]
+                            if not fut_dts.empty:
+                                next_after_settle = fut_dts.min()
+                                days_settle_to_ko = max(0, (next_after_settle.normalize() - settle_dt.normalize()).days)
+                                is_ko_at_settlement = (days_settle_to_ko == 0)
+                        except Exception:
+                            days_settle_to_ko = 5
+                            is_ko_at_settlement = False
             else:
                 is_ko_at_settlement = (not is_in_round_active and eff_days_to_kickoff == 1)
 

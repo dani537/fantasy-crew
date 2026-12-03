@@ -1693,6 +1693,358 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
             self.assertEqual(res_ko["outcomes"][0]["live_rivals_seen"], "BLIND")
             mock_actions2.place_bid.assert_not_called()
 
+    def test_pending_round_bonus_prevents_tchouameni_sale_and_enforces_kickoff_safety(self):
+        """
+        Regression test for Dec 1 Tchouameni incident:
+        - Exact Biwenger bonus formula reproduces J14 (31 pts, rank 12 -> 2,387,000 €; 90% = 2,148,000 €).
+        - Split/partial round (J23 part 1 with 2 matches) NEVER credits a false pending bonus.
+        - Kickoff day (`must_be_solvent_now=True`) STRICTLY returns 0 € pending bonus (anti-zero safety).
+        """
+        rules = LeagueRulesEngine.from_api_payload(
+            {
+                "id": 1643248,
+                "name": "AZ Finance",
+                "scoreID": 5,
+                "settings": {
+                    "maximumBid": "quarterTeam",
+                    "bonusPoint": 50000,
+                    "bonusFixed": 0,
+                    "bonusRoundPointsPosition": [[4, 3000], [11, 24000], [12, 27000], [13, 30000], [14, 33000]],
+                    "splitRound": "recalculation",
+                },
+            },
+            apply_env_overrides=False,
+        )
+        self.assertEqual(rules.compute_round_bonus_eur(points=31, round_rank=12), 2_387_000)
+
+        # Build realistic calendar: J14 (10 matches Nov 27..Nov 30 20:00 UTC), J23 part 1 (2 matches Dec 2), J15 (10 matches Dec 4..Dec 7)
+        cal_rows = []
+        j14_dts = [
+            "2026-11-27 20:00:00", "2026-11-28 13:00:00", "2026-11-28 15:15:00", "2026-11-28 17:30:00",
+            "2026-11-28 20:00:00", "2026-11-29 13:00:00", "2026-11-29 15:15:00", "2026-11-29 17:30:00",
+            "2026-11-29 20:00:00", "2026-11-30 20:00:00",
+        ]
+        for i, dt_s in enumerate(j14_dts, start=1):
+            cal_rows.append({"round_id": 4912, "jornada_num": 14, "part": 1, "match_id": 50830 + i, "fecha_hora": dt_s})
+        for i, dt_s in enumerate(["2026-12-02 18:00:00", "2026-12-02 20:30:00"], start=1):
+            cal_rows.append({"round_id": 4921, "jornada_num": 23, "part": 1, "match_id": 50930 + i, "fecha_hora": dt_s})
+        for i in range(10):
+            cal_rows.append({"round_id": 4913, "jornada_num": 15, "part": 1, "match_id": 50850 + i, "fecha_hora": f"2026-12-0{4 + (i // 4)} 20:00:00"})
+        df_cal = pd.DataFrame(cal_rows)
+
+        # Case A: Tuesday Dec 1 09:05 Madrid (all J14 matches finished, payout Tue ~16:00 < Wed Dec 2 19:00 J23 KO)
+        now_tue = pd.Timestamp("2026-12-01 09:05:00")
+        p_tue = rules.compute_round_phase(now_ts=now_tue, df_calendar=df_cal)
+        self.assertFalse(p_tue.must_be_solvent_now)
+        pb_tue = rules.estimate_pending_round_bonus(
+            now_ts=now_tue,
+            df_calendar=df_cal,
+            phase_ctx=p_tue,
+            settled_jornadas={1, 2, 13},
+            live_round_info={"jornada_num": 14, "my_round_points": 31, "my_round_rank": 12, "lineup_counts": True},
+        )
+        self.assertEqual(pb_tue["jornada_num"], 14)
+        self.assertEqual(pb_tue["raw_bonus_eur"], 2_387_000)
+        self.assertEqual(pb_tue["conservative_bonus_eur"], 2_148_000)
+        self.assertTrue(pb_tue["all_matches_finished"])
+
+        # Case B: Wednesday Dec 2 09:05 Madrid (kickoff day of J23 -> MUST return 0 €!)
+        now_wed = pd.Timestamp("2026-12-02 09:05:00")
+        p_wed = rules.compute_round_phase(now_ts=now_wed, df_calendar=df_cal)
+        self.assertTrue(p_wed.must_be_solvent_now)
+        pb_wed = rules.estimate_pending_round_bonus(
+            now_ts=now_wed,
+            df_calendar=df_cal,
+            phase_ctx=p_wed,
+            settled_jornadas={13},
+            live_round_info={"jornada_num": 14, "my_round_points": 31, "my_round_rank": 12, "lineup_counts": True},
+        )
+        self.assertEqual(pb_wed["conservative_bonus_eur"], 0)
+        self.assertEqual(pb_wed["reason"], "KICKOFF_DAY_CASH_ONLY")
+
+        # Case C: Thursday Dec 3 09:05 Madrid (J14 settled; J23 part 1 only had 2 matches -> split round MUST NOT credit bonus!)
+        now_thu = pd.Timestamp("2026-12-03 09:05:00")
+        p_thu = rules.compute_round_phase(now_ts=now_thu, df_calendar=df_cal)
+        pb_thu = rules.estimate_pending_round_bonus(
+            now_ts=now_thu,
+            df_calendar=df_cal,
+            phase_ctx=p_thu,
+            settled_jornadas={13, 14},
+            live_round_info={"jornada_num": 23, "my_round_points": 21, "my_round_rank": 5, "lineup_counts": True},
+        )
+        self.assertEqual(pb_thu["conservative_bonus_eur"], 0)
+
+    def test_routine_sales_order_smart_collateral_and_thin_squad_guards(self):
+        """
+        Verifies:
+        1) Flips/bench offers (`Hinojo`, `Prati`) are ALWAYS processed before `STRUCTURAL_STARTER` (`Tchouameni`)
+           regardless of DataFrame row order, keeping `starter_churn_guard` engaged!
+        2) Smart solvency collateral picks lower-xP/cheaper starters before exposing a 5.8M core starter.
+        3) Thin-squad role & listing protection prevents downgrading a 4.36M XI starter (`Cancelo`) to SPECULATIVE_FLIP.
+        """
+        from src.tools.strategy_engine.xp_model import ExpectedPointsEngine
+        from src.tools.strategy_engine.auction_model import AuctionBidModel
+        rules = LeagueRulesEngine(credit_limit_ratio=0.25, market_max_user_sales=5)
+        xp_eng = ExpectedPointsEngine(multipos_csv_path="__nonexistent__.csv")
+        opt = PortfolioOptimizer(xp_engine=xp_eng, auction_model=AuctionBidModel(), rules=rules)
+
+        # Build 13-player squad with Tchouameni FIRST in DataFrame (worst-case row order!)
+        squad_rows = [
+            {"player_id": 26048, "nombre": "Tchouameni", "posicion": "Centrocampista", "equipo": "Real Madrid", "estado": "ok", "precio": 5_760_000, "subida_24h": -40_000, "propietario_liga": "Dani SR", "acquired_date": "2026-09-21", "precio_compra": 4_970_040},
+            {"player_id": 1, "nombre": "Remiro", "posicion": "Portero", "equipo": "Real Sociedad", "estado": "ok", "precio": 2_790_000, "subida_24h": -20_000, "propietario_liga": "Dani SR"},
+            {"player_id": 2, "nombre": "Cancelo", "posicion": "Defensa", "equipo": "Barcelona", "estado": "ok", "precio": 4_360_000, "subida_24h": 10_000, "propietario_liga": "Dani SR"},
+            {"player_id": 3, "nombre": "Javi", "posicion": "Defensa", "equipo": "Celta", "estado": "ok", "precio": 2_270_000, "subida_24h": -20_000, "propietario_liga": "Dani SR"},
+            {"player_id": 4, "nombre": "Quagliata", "posicion": "Defensa", "equipo": "Deportivo", "estado": "ok", "precio": 1_860_000, "subida_24h": -10_000, "propietario_liga": "Dani SR"},
+            {"player_id": 5, "nombre": "Belocian", "posicion": "Defensa", "equipo": "Racing", "estado": "ok", "precio": 1_570_000, "subida_24h": 50_000, "propietario_liga": "Dani SR"},
+            {"player_id": 6, "nombre": "Arda", "posicion": "Centrocampista", "equipo": "Real Madrid", "estado": "ok", "precio": 19_440_000, "subida_24h": 100_000, "propietario_liga": "Dani SR"},
+            {"player_id": 7, "nombre": "Soriano", "posicion": "Centrocampista", "equipo": "Deportivo", "estado": "ok", "precio": 6_430_000, "subida_24h": 0, "propietario_liga": "Dani SR"},
+            {"player_id": 8, "nombre": "Berenguer", "posicion": "Delantero", "equipo": "Athletic", "estado": "ok", "precio": 6_670_000, "subida_24h": 80_000, "propietario_liga": "Dani SR"},
+            {"player_id": 9, "nombre": "Fer Nino", "posicion": "Delantero", "equipo": "Elche", "estado": "ok", "precio": 4_520_000, "subida_24h": -30_000, "propietario_liga": "Dani SR"},
+            {"player_id": 10, "nombre": "Adeyemi", "posicion": "Delantero", "equipo": "Barcelona", "estado": "ok", "precio": 6_300_000, "subida_24h": -50_000, "propietario_liga": "Dani SR"},
+            {"player_id": 14466, "nombre": "Hinojo", "posicion": "Defensa", "equipo": "Espanyol", "estado": "ok", "precio": 990_000, "subida_24h": -20_000, "propietario_liga": "Dani SR"},
+            {"player_id": 42814, "nombre": "Prati", "posicion": "Centrocampista", "equipo": "Racing", "estado": "ok", "precio": 870_000, "subida_24h": -10_000, "propietario_liga": "Dani SR"},
+        ]
+        # Add free agents so MarketScarcityEngine has comparables
+        free_rows = [
+            {"player_id": 500 + i, "nombre": f"Free_{i}", "posicion": pos_n, "equipo": "Getafe", "estado": "ok", "precio": 4_500_000, "subida_24h": 0, "propietario_liga": "Libre"}
+            for i, pos_n in enumerate(["Centrocampista"] * 6 + ["Defensa"] * 6 + ["Delantero"] * 4)
+        ]
+        sq_df = pd.DataFrame(squad_rows)
+        mkt_all = pd.DataFrame(squad_rows + free_rows)
+
+        xp_rows = []
+        xp_vals = {
+            26048: ("MF", 4.85), 1: ("GK", 4.1), 2: ("DF", 4.0), 3: ("DF", 4.4), 4: ("DF", 3.5), 5: ("DF", 3.6),
+            6: ("MF", 8.8), 7: ("MF", 5.8), 8: ("FW", 6.2), 9: ("FW", 5.5), 10: ("FW", 5.0),
+            14466: ("DF", 2.5), 42814: ("MF", 2.4),
+        }
+        for r in squad_rows + free_rows:
+            pid = r["player_id"]
+            if pid in xp_vals:
+                ln, xv = xp_vals[pid]
+            else:
+                ln = {"Centrocampista": "MF", "Defensa": "DF", "Delantero": "FW"}[r["posicion"]]
+                xv = 5.4
+            xp_rows.append({
+                "player_id": pid, "nombre": r["nombre"], "equipo": r["equipo"], "natural_pos": ln,
+                "valid_lines": ln, "is_available": True, "estado": "ok",
+                "p_start": 0.90 if pid not in (14466, 42814) else 0.55,
+                "p_start_healthy": 0.90 if pid not in (14466, 42814, 2) else (0.68 if pid == 2 else 0.55),
+                "xp_healthy": xv, "match_mult": 1.0, "xp_base": xv,
+                "xp_GK": xv if ln == "GK" else 0.0, "xp_DF": xv if ln == "DF" else 0.0,
+                "xp_MF": xv if ln == "MF" else 0.0, "xp_FW": xv if ln == "FW" else 0.0,
+                "xp_best": xv, "best_line": ln,
+            })
+        xp_df = pd.DataFrame(xp_rows)
+        efr_map = {r["player_id"]: float(r["subida_24h"]) * 2.5 for r in squad_rows}
+        efr_map[26048] = -100_000.0  # Moderate dip, NOT a severe crash
+        offers_map = {
+            26048: 5_662_800.0,  # -1.69% Machine offer on Tchouameni
+            14466: 957_500.0,    # Hinojo
+            42814: 899_000.0,    # +3.33% peak offer on Prati
+        }
+
+        # Test 1: Even with 0 pending bonus & cash=-1.435M, Hinojo + Prati clear debt FIRST -> Tchouameni MUST NOT be sold!
+        plan_no_pb = opt.generate_daily_plan(
+            current_date="2026-12-01",
+            my_manager_name="Dani SR",
+            current_cash=-1_435_082.0,
+            squad_df=sq_df,
+            df_market_all=mkt_all,
+            market_listings_df=pd.DataFrame(),
+            xp_table=xp_df,
+            efr_map=efr_map,
+            active_offers_map=offers_map,
+            is_kickoff_day=False,
+            days_to_kickoff=1,
+            pending_round_bonus_eur=0.0,
+        )
+        sold_pids_no_pb = {int(s["player_id"]) for s in plan_no_pb["all_sales"]}
+        self.assertNotIn(26048, sold_pids_no_pb, "Flips must clear debt before evaluating Tchouameni!")
+
+        # Test 2: With J14 pending bonus (+2.148M €), Tchouameni is doubly protected AND Cancelo is classified STRUCTURAL_STARTER!
+        plan_with_pb = opt.generate_daily_plan(
+            current_date="2026-12-01",
+            my_manager_name="Dani SR",
+            current_cash=-1_435_082.0,
+            squad_df=sq_df,
+            df_market_all=mkt_all,
+            market_listings_df=pd.DataFrame(),
+            xp_table=xp_df,
+            efr_map=efr_map,
+            active_offers_map=offers_map,
+            is_kickoff_day=False,
+            days_to_kickoff=1,
+            pending_round_bonus_eur=2_148_000.0,
+        )
+        sold_pids_pb = {int(s["player_id"]) for s in plan_with_pb["all_sales"]}
+        self.assertNotIn(26048, sold_pids_pb)
+        theses_by_pid = {int(t["player_id"]): t for t in plan_with_pb["asset_theses"]}
+        self.assertEqual(theses_by_pid[2]["rol"], "STRUCTURAL_STARTER")
+
+        # Test 3: Smart collateral for a 1.435M debt picks cheaper/lower-xP starters BEFORE Tchouameni (5.76M, 4.85 xP)
+        role_map = {
+            26048: "STRUCTURAL_STARTER", 4: "STRUCTURAL_STARTER", 5: "STRUCTURAL_STARTER",
+            14466: "BENCH_PATCH", 6: "FRANCHISE_CORE",
+        }
+        col_sq = sq_df[sq_df["player_id"].isin(role_map.keys())].copy()
+        listings_col = opt.select_top_k_preventive_listings(
+            final_sq=col_sq,
+            role_by_pid=role_map,
+            npv_by_pid={},
+            efr_map=efr_map,
+            projected_max_debt_eur=1_435_000.0,
+            sell_locked_ids=set(),
+            untouchable_ids=set(),
+            max_slots=5,
+            xp_by_pid={26048: 4.85, 4: 3.5, 5: 3.6, 14466: 2.5, 6: 8.8},
+        )
+        listed_pids_col = [int(x["player_id"]) for x in listings_col]
+        self.assertIn(14466, listed_pids_col)
+        self.assertIn(4, listed_pids_col)
+        self.assertNotIn(26048, listed_pids_col, "Smart collateral must NOT expose 5.76M Tchouameni when cheaper starters cover 1.435M debt!")
+
+    def test_comuniate_accent_surname_team_matching_and_no_unfair_crush(self):
+        """Verifies Comuniate accent/surname/team-alias matching & prevents crushing teams missing from preview."""
+        from src.tools.strategy_engine.xp_model import ExpectedPointsEngine, build_comuniate_lookup, lookup_comuniate_entry
+
+        entries = [
+            ("Real Madrid", "Tchouaméni", (1.0, False)),
+            ("Athletic Club", "Álex Berenguer", (1.0, False)),
+            ("Real Sociedad", "Alex Remiro", (1.0, False)),
+            ("Barcelona", "Joao Cancelo", (1.0, False)),
+            ("Elche", "Lucas Cepeda", (1.0, False)),
+            ("Elche", "Fernando Niño", (1.0, False)),
+            ("Espanyol", "Roger Hinojo", (0.8, False)),
+        ]
+        lk = build_comuniate_lookup(entries)
+        for team, nm in [
+            ("Real Madrid", "Tchouameni"),
+            ("Athletic", "Berenguer"),
+            ("Real Sociedad", "Remiro"),
+            ("Barcelona", "Cancelo"),
+            ("Elche", "Cepeda"),
+            ("Elche", "Fer Niño"),
+            ("Espanyol", "Hinojo"),
+        ]:
+            hit = lookup_comuniate_entry(lk, team, nm)
+            self.assertIsNotNone(hit, f"Expected Comuniate match for {nm} ({team})")
+            self.assertGreaterEqual(hit[0], 0.8)
+
+        # Verify team NOT present in Comuniate round is NOT crushed to 0.24
+        xp_eng = ExpectedPointsEngine(multipos_csv_path="__nonexistent__.csv")
+        df_mkt = pd.DataFrame([
+            {"player_id": 100, "nombre": "Tchouameni", "equipo": "Real Madrid", "posicion": "Centrocampista", "estado": "ok", "precio": 5_800_000, "media_puntos": 5.0},
+            {"player_id": 101, "nombre": "Regular Celta", "equipo": "Celta", "posicion": "Defensa", "estado": "ok", "precio": 4_500_000, "media_puntos": 4.8},
+        ])
+        df_com = pd.DataFrame([
+            {"equipo": "Real Madrid", "nombre": "Tchouaméni", "titularidad": "100%", "suplente": "", "duda": "0"},
+        ])
+        df_xp = xp_eng.compute_xp_table(df_market_today=df_mkt, df_reports_past=pd.DataFrame(), df_calendar=pd.DataFrame(), target_jornada_num=15, df_comuniate_round=df_com)
+        by_id = df_xp.set_index("player_id")
+        self.assertGreaterEqual(float(by_id.loc[100, "p_start"]), 0.99)
+        self.assertGreaterEqual(float(by_id.loc[101, "p_start"]), 0.70, "Team absent from Comuniate preview must not be crushed!")
+
+    def test_pre_close_sniper_critical_abort_alerts_and_rollover_guard(self):
+        """Verifies arriving after staged close (even if live market rolled over to tomorrow) triggers critical abort + alert + EXPIRED."""
+        from unittest.mock import patch
+        from src.tools.scheduler.pre_market_close import PreMarketCloseSniper
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "test_sniper_abort.db")
+            mem = StrategyMemoryLedger(db_path=db_p, sync_sheets=False)
+            staged_close = 1_796_277_600  # Dec 3 07:00 Madrid
+            tomorrow_close = staged_close + 86_400
+            mem.stage_pre_close_bids(
+                [{
+                    "player_id": 32629, "nombre": "Marc Casadó", "position": "MF", "regime": "CORE_XI_UPGRADE",
+                    "market_price": 2_630_000, "ask_price": 2_630_000, "until_ts": staged_close, "priority_rank": 1,
+                    "bid_0_rivals": 2_632_500, "bid_1_rival": 2_705_072, "bid_2plus_rivals": 0, "bid_blind": 2_660_197,
+                    "context": {"is_kickoff_day_at_settlement": False, "safe_debt_cap": 5_000_000, "reserve_buf": 0, "max_bids_allowed": 4, "team_max_size": 19},
+                }],
+                close_date="2026-12-03",
+            )
+            with patch("src.tools.scheduler.pre_market_close.NotificationHub.dispatch_pre_close_report", return_value={"sent": True}) as mock_nt:
+                sniper = PreMarketCloseSniper(
+                    mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                    memory_ledger=mem,
+                    until_fetcher=lambda: tomorrow_close,
+                    clock_fn=lambda: float(staged_close + 60),  # 1 min AFTER today's close!
+                )
+                res = sniper.execute(close_date="2026-12-03", notify=True)
+            self.assertFalse(res["triggered"])
+            self.assertTrue(res.get("critical_abort"))
+            self.assertIn("MISSED_CLOSE_WINDOW", res["reason"])
+            mock_nt.assert_called_once()
+            rows_after = mem.get_staged_bids_for_close_date("2026-12-03")
+            self.assertEqual(rows_after[0]["status"], "EXPIRED")
+
+    def test_sync_local_tabs_decimal_normalization_midweek_settle_and_rival_cooldown(self):
+        """Verifies CI tab hydration lists, Spanish decimal comma normalization, midweek settle->KO days, and rival cooldown."""
+        from src.tools.data_extraction.sync_local import MEMORY_TAB_PKS, PULSE_LIGHT_TAB_PKS, _values_to_typed_df
+
+        self.assertIn("Primas_Jornadas", MEMORY_TAB_PKS)
+        self.assertIn("Movimientos", MEMORY_TAB_PKS)
+        self.assertIn("Primas_Jornadas", PULSE_LIGHT_TAB_PKS)
+        self.assertIn("Movimientos", PULSE_LIGHT_TAB_PKS)
+
+        df_typed = _values_to_typed_df([
+            ["player_id", "media_puntos", "xp_best", "racha_fitness", "plantilla_ids"],
+            ["26048", "4,78", "4,1", "3,None,5,6,9", "7003,897,1952"],
+        ])
+        self.assertAlmostEqual(float(df_typed.iloc[0]["media_puntos"]), 4.78, places=2)
+        self.assertAlmostEqual(float(df_typed.iloc[0]["xp_best"]), 4.1, places=2)
+        self.assertEqual(str(df_typed.iloc[0]["racha_fitness"]), "3,None,5,6,9")
+        self.assertEqual(str(df_typed.iloc[0]["plantilla_ids"]), "7003,897,1952")
+
+        # Rival cooldown persistence
+        with tempfile.TemporaryDirectory() as td:
+            mem = StrategyMemoryLedger(db_path=os.path.join(td, "cd.db"), sync_sheets=False)
+            mem.record_rival_bid_cooldown(26131, "Joan GM", 1_650_000, today_iso="2026-12-03", cooldown_days=4)
+            active = mem.get_rival_bid_cooldowns(today_iso="2026-12-05")
+            self.assertIn("26131:joan gm", active)
+            expired = mem.get_rival_bid_cooldowns(today_iso="2026-12-08")
+            self.assertEqual(expired, {})
+
+        # Midweek J23 (Dec 2) -> settle Dec 3 07:00 -> next KO J15 Dec 4 21:00 = 1 day (not hardcoded 5!)
+        from src.tools.strategy_engine.xp_model import ExpectedPointsEngine
+        from src.tools.strategy_engine.auction_model import AuctionBidModel
+        rules = LeagueRulesEngine(credit_limit_ratio=0.25, market_max_user_sales=5)
+        df_cal = pd.DataFrame([
+            {"round_id": 4921, "jornada_num": 23, "part": 1, "match_id": 1, "fecha_hora": "2026-12-02 18:00:00"},
+            {"round_id": 4913, "jornada_num": 15, "part": 1, "match_id": 2, "fecha_hora": "2026-12-04 20:00:00"},
+        ])
+        phase_dec2 = rules.compute_round_phase(now_ts=pd.Timestamp("2026-12-02 09:05:00"), df_calendar=df_cal)
+        xp_eng = ExpectedPointsEngine(multipos_csv_path="__nonexistent__.csv")
+        opt = PortfolioOptimizer(xp_engine=xp_eng, auction_model=AuctionBidModel(), rules=rules)
+        sq_min = pd.DataFrame([
+            {"player_id": 1, "nombre": "GK", "posicion": "Portero", "equipo": "A", "estado": "ok", "precio": 2_000_000, "subida_24h": 0, "propietario_liga": "Dani SR"},
+        ])
+        mkt_min = pd.DataFrame([
+            {"player_id": 1, "nombre": "GK", "posicion": "Portero", "equipo": "A", "estado": "ok", "precio": 2_000_000, "subida_24h": 0, "propietario_liga": "Dani SR"},
+            {"player_id": 32629, "nombre": "Marc Casadó", "posicion": "Centrocampista", "equipo": "Deportivo", "estado": "ok", "precio": 2_630_000, "subida_24h": 0, "propietario_liga": "Libre"},
+        ])
+        listings_min = pd.DataFrame([
+            {"player_id": 32629, "jugador": "Marc Casadó", "seller_name": "Mercado", "precio_mercado_dia": 2_630_000, "ask_price": 2_630_000, "until_ts": 1_796_277_600},
+        ])
+        xp_min = pd.DataFrame([
+            {"player_id": 1, "nombre": "GK", "equipo": "A", "natural_pos": "GK", "valid_lines": "GK", "is_available": True, "estado": "ok", "p_start": 0.9, "p_start_healthy": 0.9, "xp_healthy": 4.0, "match_mult": 1.0, "xp_base": 4.0, "xp_GK": 4.0, "xp_DF": 0.0, "xp_MF": 0.0, "xp_FW": 0.0, "xp_best": 4.0, "best_line": "GK"},
+            {"player_id": 32629, "nombre": "Marc Casadó", "equipo": "Deportivo", "natural_pos": "MF", "valid_lines": "MF", "is_available": True, "estado": "ok", "p_start": 0.9, "p_start_healthy": 0.9, "xp_healthy": 4.5, "match_mult": 1.0, "xp_base": 4.5, "xp_GK": 0.0, "xp_DF": 0.0, "xp_MF": 4.5, "xp_FW": 0.0, "xp_best": 4.5, "best_line": "MF"},
+        ])
+        plan_dec2 = opt.generate_daily_plan(
+            current_date="2026-12-02",
+            my_manager_name="Dani SR",
+            current_cash=8_471_218.0,
+            squad_df=sq_min,
+            df_market_all=mkt_min,
+            market_listings_df=listings_min,
+            xp_table=xp_min,
+            efr_map={32629: 50_000.0},
+            phase_ctx=phase_dec2,
+            df_calendar=df_cal,
+            compute_pre_close_ladders=True,
+        )
+        self.assertEqual(plan_dec2["settlement_context"]["days_settlement_to_kickoff"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

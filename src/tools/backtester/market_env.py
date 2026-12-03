@@ -949,6 +949,7 @@ class AZFinanceMarketEnv:
         opt_max_squad_cap = min(int(self.rules.team_max_size), max(int(opt.max_squad_size), soft_max))
         supports_standings = "causal_standings_ctx" in inspect.signature(opt.generate_daily_plan).parameters
         supports_phase_ctx = "phase_ctx" in inspect.signature(opt.generate_daily_plan).parameters
+        supports_pending_bonus = "pending_round_bonus_eur" in inspect.signature(opt.generate_daily_plan).parameters
         stressed_injuries: Dict[int, str] = {}
 
         sim_dates = [d for d in self.view.all_dates if start_date <= d <= eff_end_date]
@@ -1286,6 +1287,33 @@ class AZFinanceMarketEnv:
                     )
                     if supports_phase_ctx:
                         dp_kwargs["phase_ctx"] = phase_ctx
+                    if supports_pending_bonus:
+                        pb_eur_bt = 0.0
+                        if not phase_ctx.must_be_solvent_now and not is_kickoff_day:
+                            cand_bt = self.rules.find_unsettled_complete_round(
+                                now_ts=pd.Timestamp(f"{date_str} 12:00:00"),
+                                df_calendar=cal_causal,
+                                phase_ctx=phase_ctx,
+                                settled_jornadas=set(self.settled_rounds.keys()),
+                            )
+                            if cand_bt is not None and int(cand_bt["jornada_num"]) in self.locked_round_lineups:
+                                lock_bt = self.locked_round_lineups[int(cand_bt["jornada_num"])]
+                                xi_bt_ids = [
+                                    int(sl.get("player_id") or 0)
+                                    for sl in (lock_bt.get("slots") or [])
+                                    if int(sl.get("player_id") or 0) > 0
+                                ]
+                                pb_res_bt = self.rules.estimate_pending_round_bonus(
+                                    now_ts=pd.Timestamp(f"{date_str} 12:00:00"),
+                                    df_calendar=cal_causal,
+                                    phase_ctx=phase_ctx,
+                                    settled_jornadas=set(self.settled_rounds.keys()),
+                                    df_reports_past=past_reports,
+                                    locked_lineup_ids=xi_bt_ids,
+                                    locked_lineup_solvent=bool(lock_bt.get("is_solvent", True)),
+                                )
+                                pb_eur_bt = float(pb_res_bt.get("conservative_bonus_eur") or 0.0)
+                        dp_kwargs["pending_round_bonus_eur"] = pb_eur_bt
                     if supports_standings:
                         curr_nw = self.cash + sum(
                             float(mkt_idx.get(p, {}).get("precio", st.purchase_price))

@@ -249,17 +249,23 @@ def run_daily_market_capture(max_deep_enrich: int = None):
         except Exception:
             pass
 
+    comuniate_entries = []
     if os.path.exists("data/raw/comuniate.csv"):
         try:
             df_com = pd.read_csv("data/raw/comuniate.csv")
             for _, r in df_com.iterrows():
-                pname = str(r.get("nombre", "")).strip().lower()
-                comuniate_map[pname] = {
-                    "titular": r.get("titularidad"),
-                    "duda": r.get("duda")
-                }
+                comuniate_entries.append((
+                    str(r.get("equipo", "") or ""),
+                    str(r.get("nombre", "") or ""),
+                    {
+                        "titular": r.get("titularidad"),
+                        "duda": r.get("duda"),
+                    },
+                ))
         except Exception:
             pass
+    from src.tools.strategy_engine.xp_model import build_comuniate_lookup, lookup_comuniate_entry
+    comuniate_lookup = build_comuniate_lookup(comuniate_entries)
 
     # 3. Target players: prioritize market + owned in our league + highest price/movement
     all_pids = [int(p) for p in sorted(
@@ -468,8 +474,9 @@ def run_daily_market_capture(max_deep_enrich: int = None):
         fitness_list = p_base.get("fitness", [])
         fitness_str = ",".join(map(str, fitness_list)) if isinstance(fitness_list, list) else ""
 
-        # Comuniate & League
-        com_data = comuniate_map.get(name.lower(), {})
+        # Comuniate & League (accent & surname-aware matching scoped by team)
+        team_name_p = team_map.get(p_base.get("teamID"), "Sin Equipo")
+        com_data = lookup_comuniate_entry(comuniate_lookup, team_name_p, name) or {}
         owner_name = league_owners.get(pid, "Libre")
         clause_val = league_clauses.get(pid, "")
         in_market = "SÍ" if pid in market_sales_set else "NO"
@@ -478,7 +485,7 @@ def run_daily_market_capture(max_deep_enrich: int = None):
             today_str,
             pid,
             name,
-            team_map.get(p_base.get("teamID"), "Sin Equipo"),
+            team_name_p,
             POSITION_MAP.get(p_base.get("position"), f"Pos {p_base.get('position')}"),
             age,
             nationality,

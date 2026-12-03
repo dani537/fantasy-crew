@@ -54,7 +54,7 @@ from src.tools.notifications.notifier import NotificationHub
 
 
 MIN_SECONDS_BEFORE_CLOSE = 30
-MAX_SECONDS_PRE_CLOSE_WINDOW = 3600
+MAX_SECONDS_PRE_CLOSE_WINDOW = 4500
 PRE_CLOSE_LATEST_PATH = "./data/autopilot/pre_close_latest.json"
 FIT_CDN_STATUSES = frozenset({"ok", "fit", "available", "warned", ""})
 
@@ -311,7 +311,7 @@ class PreMarketCloseSniper:
         if sec_to_close <= MIN_SECONDS_BEFORE_CLOSE and not force:
             return f"MISSED_CLOSE_WINDOW ({sec_to_close:.0f}s <= {MIN_SECONDS_BEFORE_CLOSE}s)"
         if sec_to_close > MAX_SECONDS_PRE_CLOSE_WINDOW and not force:
-            return f"OUTSIDE_PRE_CLOSE_WINDOW ({sec_to_close / 60.0:.1f}m > 60m)"
+            return f"OUTSIDE_PRE_CLOSE_WINDOW ({sec_to_close / 60.0:.1f}m > {MAX_SECONDS_PRE_CLOSE_WINDOW // 60}m)"
 
         if skip_sleep:
             return None
@@ -333,6 +333,76 @@ class PreMarketCloseSniper:
                 chunk = min(15.0, rem)
                 self._sleep(chunk)
         return None
+
+    def _handle_critical_abort(
+        self,
+        abort_reason: str,
+        event_key: str,
+        target_close_date: str,
+        until_ts: int,
+        cartridges: List[Dict[str, Any]],
+        notify: bool,
+    ) -> Dict[str, Any]:
+        """Logs critical sniper aborts to Bitacora_Agente + Pujas_Recamara and dispatches immediate error alerts."""
+        outcomes: List[Dict[str, Any]] = []
+        for c in cartridges:
+            outcomes.append({
+                "stage_id": str(c.get("stage_id") or ""),
+                "player_id": int(c.get("player_id") or 0),
+                "nombre": str(c.get("nombre") or f"ID {c.get('player_id')}"),
+                "status": "EXPIRED",
+                "live_rivals_seen": "",
+                "executed_amount": 0,
+                "execution_detail": f"Sniper abortado: {abort_reason}",
+            })
+        if not self.dry_run:
+            try:
+                # Only mark cartridges EXPIRED once the scheduled close timestamp has actually passed (or is missing);
+                # if aborted inside the 30s safety margin before close, keep DB rows intact while still alerting/failing.
+                close_already_passed = (until_ts <= 0) or (self._clock() >= float(until_ts))
+                if outcomes and close_already_passed and abort_reason.startswith(("MISSED_CLOSE_WINDOW", "NO_CLOSE_TIMESTAMP")):
+                    self.memory.update_staged_bids_batch(outcomes)
+            except Exception as e_up:
+                print(f"⚠️ No se pudo actualizar Pujas_Recamara tras aborto crítico: {e_up}")
+            try:
+                now_dt = _now_local()
+                ts_key = now_dt.strftime("%Y%m%dT%H%M%S")
+                sha, _, _ = _resolve_git_version_info()
+                self.memory.record_agent_activity_batch([
+                    {
+                        "log_id": f"{ts_key}_ABORT_PRE_MARKET_CLOSE",
+                        "fecha_hora": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                        "jornada": 0,
+                        "fase": "PRE_MARKET_CLOSE",
+                        "tipo_evento": "SNIPER_ABORTED",
+                        "jugador": ", ".join(o["nombre"] for o in outcomes[:4]),
+                        "player_id": 0,
+                        "importe_eur": 0,
+                        "estado": "ERROR",
+                        "detalle": f"Cierre={target_close_date} | Cartuchos={len(outcomes)} | Motivo={abort_reason}",
+                        "version_codigo": f"{sha} | {StrategySettings.ACTIVE_ARCHETYPE} | {self.mode}",
+                    }
+                ])
+            except Exception as e_log:
+                print(f"⚠️ No se pudo registrar SNIPER_ABORTED en Bitacora_Agente: {e_log}")
+
+        summary: Dict[str, Any] = {
+            "triggered": False,
+            "critical_abort": True,
+            "reason": abort_reason,
+            "error": f"Sniper 06:57 abortado ({abort_reason}) con {len(outcomes)} puja(s) armadas para {target_close_date}",
+            "event_key": event_key,
+            "close_date": target_close_date,
+            "until_ts": until_ts,
+            "dry_run": self.dry_run,
+            "outcomes": outcomes,
+        }
+        if notify:
+            try:
+                summary["notifications"] = NotificationHub().dispatch_pre_close_report(summary)
+            except Exception as e_nt:
+                print(f"⚠️ No se pudo enviar alerta de aborto crítico del sniper: {e_nt}")
+        return summary
 
     def execute(
         self,
@@ -376,50 +446,83 @@ class PreMarketCloseSniper:
             or self.dry_run
         )
         if not can_bid:
-            return {
-                "triggered": False,
-                "reason": "BIDS_DISABLED_IN_MODE",
-                "close_date": target_close_date,
-                "dry_run": self.dry_run,
-                "outcomes": [],
-            }
+            return self._handle_critical_abort(
+                abort_reason="BIDS_DISABLED_IN_MODE",
+                event_key=event_key,
+                target_close_date=target_close_date,
+                until_ts=0,
+                cartridges=cartridges,
+                notify=notify,
+            )
 
-        # Pre-flight `until_ts` resolution & precision wait
+        # Pre-flight `until_ts` resolution & precision wait.
+        # CRITICAL: Check staged `until_ts` FIRST so arriving right after 07:00:00 never gets
+        # silently misclassified as OUTSIDE_PRE_CLOSE_WINDOW against tomorrow's new market!
         staged_untils = [int(c.get("until_ts") or 0) for c in cartridges if int(c.get("until_ts") or 0) > 0]
+        staged_min_until = min(staged_untils) if staged_untils else 0
+        if staged_min_until > 0 and (staged_min_until - self._clock()) <= MIN_SECONDS_BEFORE_CLOSE and not force:
+            missed_reason = f"MISSED_CLOSE_WINDOW ({staged_min_until - self._clock():.0f}s <= {MIN_SECONDS_BEFORE_CLOSE}s)"
+            print(f"❌ Sniper llegó tarde al cierre programado: {missed_reason}")
+            return self._handle_critical_abort(
+                abort_reason=missed_reason,
+                event_key=event_key,
+                target_close_date=target_close_date,
+                until_ts=staged_min_until,
+                cartridges=cartridges,
+                notify=notify,
+            )
+
         until_ts = 0
         try:
             until_ts = self._fetch_live_until_ts()
         except Exception as e_u:
             print(f"⚠️ Aviso leyendo `until` en pre-flight ({e_u}); usando until de recámara.")
-        if until_ts <= 0 and staged_untils:
-            until_ts = min(staged_untils)
+        if staged_min_until > 0 and until_ts > staged_min_until + 3600:
+            # Live market already rolled over to tomorrow; honor today's staged timestamp so abort is detected cleanly.
+            until_ts = staged_min_until
+        if until_ts <= 0 and staged_min_until > 0:
+            until_ts = staged_min_until
 
         abort_reason = self._wait_until_target_window(until_ts=until_ts, force=force, skip_sleep=skip_sleep)
         if abort_reason:
-            print(f"⏭️ Sniper omitido: {abort_reason}")
-            return {
-                "triggered": False,
-                "reason": abort_reason,
-                "event_key": event_key,
-                "close_date": target_close_date,
-                "until_ts": until_ts,
-                "dry_run": self.dry_run,
-                "outcomes": [],
-            }
+            is_benign_early = abort_reason.startswith("OUTSIDE_PRE_CLOSE_WINDOW") or abort_reason.startswith("WAIT_TOO_LONG")
+            if is_benign_early:
+                print(f"⏭️ Sniper fuera de ventana temprana ({abort_reason}); salida limpia.")
+                return {
+                    "triggered": False,
+                    "critical_abort": False,
+                    "reason": abort_reason,
+                    "event_key": event_key,
+                    "close_date": target_close_date,
+                    "until_ts": until_ts,
+                    "dry_run": self.dry_run,
+                    "outcomes": [],
+                }
+            print(f"❌ Sniper abortado críticamente: {abort_reason}")
+            return self._handle_critical_abort(
+                abort_reason=abort_reason,
+                event_key=event_key,
+                target_close_date=target_close_date,
+                until_ts=until_ts,
+                cartridges=cartridges,
+                notify=notify,
+            )
 
         # Live ultra-light check right at T - lead_seconds (~06:57:00)
         snap = self._fetch_ultra_light_live_snapshot()
         live_close_ts = int(snap.get("market_close_ts") or until_ts or 0)
+        if staged_min_until > 0 and live_close_ts > staged_min_until + 3600 and not force:
+            live_close_ts = staged_min_until
         if live_close_ts > 0 and (live_close_ts - self._clock()) <= 15 and not force:
-            print("⏭️ Cierre inminente (<15s) tras fetch en vivo; abortando para no pujar al mercado siguiente.")
-            return {
-                "triggered": False,
-                "reason": "MISSED_CLOSE_WINDOW_POST_FETCH",
-                "event_key": event_key,
-                "close_date": target_close_date,
-                "dry_run": self.dry_run,
-                "outcomes": [],
-            }
+            print("❌ Cierre inminente (<15s) tras fetch en vivo; abortando para no pujar al mercado siguiente.")
+            return self._handle_critical_abort(
+                abort_reason="MISSED_CLOSE_WINDOW_POST_FETCH",
+                event_key=event_key,
+                target_close_date=target_close_date,
+                until_ts=live_close_ts,
+                cartridges=cartridges,
+                notify=notify,
+            )
 
         directives = self.memory.resolve_active_directives()
         blacklisted_ids: Set[int] = set(directives.get("blacklist_buy_ids") or set())
@@ -706,6 +809,8 @@ def main() -> None:
                 )
         else:
             print(f"💤 PRE_MARKET_CLOSE sin disparo: {res.get('reason')}")
+            if res.get("critical_abort"):
+                sys.exit(1)
     except Exception as e:
         print(f"❌ ERROR CRÍTICO EN PRE_MARKET_CLOSE: {e}")
         traceback.print_exc()

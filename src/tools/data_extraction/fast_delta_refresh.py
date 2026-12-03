@@ -119,6 +119,7 @@ class FastDeltaRefresh:
             "market_has_live_bid_signal": False,  # True if any sale item exposed a live bid-count key
             "market_sales": [],             # list of dicts ready for listings_df
             "manager_id_by_name": {},       # manager_name -> user_id
+            "live_standings": {},         # {my_rank, total_managers, my_points, leader_points, second_points, podium_points}
             "live_player_status": {},       # str(pid) -> {status, price, subida_24h, name, team, position, alt_positions}
             "multipos_map": {},             # str(pid) -> sorted list of valid lines (e.g. ["DF", "FW", "MF"])
             "league_bulletin": {},          # Structured Liga news: clauses, deals, shields, standings, injuries
@@ -473,6 +474,37 @@ class FastDeltaRefresh:
                         uname = str(st_row.get("name", "") or "").strip()
                         if uid > 0 and uname:
                             result["manager_id_by_name"][uname] = uid
+                    if standings_rows:
+                        ranked_st = sorted(
+                            standings_rows,
+                            key=lambda r: (
+                                -float(r.get("points") or 0),
+                                int(r.get("position") or 999),
+                            ),
+                        )
+                        my_st_idx = next(
+                            (
+                                idx_s for idx_s, r in enumerate(ranked_st)
+                                if int(r.get("id") or 0) == team_id
+                                or str(r.get("name") or "").strip().lower() == team_name.strip().lower()
+                            ),
+                            None,
+                        )
+                        if my_st_idx is not None:
+                            my_row_st = ranked_st[my_st_idx]
+                            leader_pts_st = float(ranked_st[0].get("points") or 0)
+                            second_pts_st = float(ranked_st[1].get("points") or leader_pts_st) if len(ranked_st) > 1 else leader_pts_st
+                            podium_pts_st = float(ranked_st[min(2, len(ranked_st) - 1)].get("points") or leader_pts_st)
+                            result["live_standings"] = {
+                                "my_rank": int(my_row_st.get("position") or (my_st_idx + 1)),
+                                "total_managers": len(ranked_st),
+                                "my_points": float(my_row_st.get("points") or 0),
+                                "leader_points": leader_pts_st,
+                                "second_points": second_pts_st,
+                                "podium_points": podium_pts_st,
+                                "leader_name": str(ranked_st[0].get("name") or ""),
+                                "leader_team_value": float(ranked_st[0].get("teamValue") or 0),
+                            }
                     os.makedirs("./data/raw", exist_ok=True)
                     with open("./data/raw/live_league_settings.json", "w", encoding="utf-8") as fl:
                         json.dump(lg_data, fl, ensure_ascii=False, indent=2)
@@ -536,6 +568,79 @@ class FastDeltaRefresh:
         with open(LIVE_DELTA_CACHE_PATH, "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
         return result
+
+    def fetch_round_live_standing(
+        self,
+        round_id: int,
+        league_id: int,
+        team_id: int,
+        team_name: str = "",
+        jornada_num: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Lightweight 1-call lookup against `/api/v2/rounds/league/{round_id}` to fetch our exact
+        locked lineup points, round rank, and `count` (solvency) flag for an active/unsettled round.
+        """
+        if not round_id or round_id <= 0 or not league_id or not team_id:
+            return None
+        auth = self._ensure_auth()
+        if not auth or not auth.session:
+            return None
+        hdrs = {
+            "Authorization": f"Bearer {auth.token}",
+            "X-League": str(league_id),
+            "X-User": str(team_id),
+            "Accept": "application/json",
+        }
+        try:
+            r = auth.session.get(f"{API_BASE}/rounds/league/{int(round_id)}", headers=hdrs, timeout=12)
+            if r.status_code != 200:
+                return None
+            data = (r.json() or {}).get("data") or {}
+            st_rows = (data.get("league") or {}).get("standings") or []
+            if not st_rows:
+                return None
+            # Rank managers by round lineup points (descending)
+            scored_list: List[tuple[int, float, Dict[str, Any]]] = []
+            my_entry: Optional[Dict[str, Any]] = None
+            for row in st_rows:
+                rid_u = int(row.get("id") or 0)
+                lu = row.get("lineup") if isinstance(row.get("lineup"), dict) else {}
+                lu_pts = lu.get("points")
+                pts_val = float(lu_pts) if lu_pts is not None else -999.0
+                scored_list.append((rid_u, pts_val, row))
+                if rid_u == int(team_id) or (team_name and str(row.get("name") or "").strip().lower() == team_name.strip().lower()):
+                    my_entry = row
+            if my_entry is None:
+                return None
+            lu_me = my_entry.get("lineup") if isinstance(my_entry.get("lineup"), dict) else {}
+            my_pts = float(lu_me["points"]) if lu_me.get("points") is not None else None
+            my_counts = bool(lu_me.get("count", True))
+            my_lu_pids = [
+                int((p.get("id") if isinstance(p, dict) else p) or 0)
+                for p in (lu_me.get("players") or [])
+                if int((p.get("id") if isinstance(p, dict) else p) or 0) > 0
+            ]
+            # Determine our round rank among counting managers when points are present
+            round_rank = 0
+            if my_pts is not None:
+                valid_pts = sorted(
+                    [p_v for _, p_v, r_o in scored_list if p_v > -900 and (r_o.get("lineup") or {}).get("count", True)],
+                    reverse=True,
+                )
+                if valid_pts:
+                    round_rank = sum(1 for v in valid_pts if v > my_pts) + 1
+            return {
+                "round_id": int(round_id),
+                "jornada_num": int(jornada_num),
+                "my_round_points": my_pts,
+                "my_round_rank": int(round_rank),
+                "lineup_counts": my_counts,
+                "lineup_player_ids": my_lu_pids,
+            }
+        except Exception as e:
+            print(f"⚠️ FastDeltaRefresh /rounds/league/{round_id} warning: {e}")
+            return None
 
     @staticmethod
     def _build_league_bulletin(

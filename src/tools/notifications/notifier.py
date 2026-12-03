@@ -255,6 +255,20 @@ class NotificationHub:
             f"Once MILP J{summary.get('target_jornada_num')}: {lu.get('formation', '4-4-2')} ({lu.get('expected_points', 0):.1f} xP)",
             "",
         ]
+        pb_info = summary.get("pending_round_bonus") or {}
+        if int(pb_info.get("conservative_bonus_eur") or 0) > 0:
+            lines.insert(
+                3,
+                f"Prima Pendiente Estimada J{pb_info.get('jornada_num', '?')}: "
+                f"+{int(pb_info['conservative_bonus_eur']):,} € ({pb_info.get('status_label', 'pendiente de abono')})",
+            )
+        missed_sn = summary.get("sniper_missed_bids") or []
+        if missed_sn:
+            m_names = ", ".join(str(m.get("nombre") or "") for m in missed_sn)
+            lines.insert(
+                3,
+                f"🚨 ALERTA CRÍTICA: El Sniper 06:57 NO ejecutó {len(missed_sn)} puja(s) armadas hoy ({m_names})!",
+            )
         if lu.get("slots"):
             xi_str = ", ".join(f"{s['nombre']} ({s['linea']} {s['xp']:.1f})" for s in lu["slots"])
             lines.append(f"Titulares: {xi_str}")
@@ -276,6 +290,22 @@ class NotificationHub:
                     f"  - {sc['nombre']} ({sc.get('position', '')}){tag}: "
                     f"0 riv {b0:,} € | 1 riv {b1_txt} | 2+ riv {b2_txt} | ciegas {bb:,} €"
                 )
+        if summary.get("sniper_missed_bids"):
+            m_list = summary["sniper_missed_bids"]
+            m_names = ", ".join(esc(str(m.get("nombre", ""))) for m in m_list)
+            out.append(
+                f"\n🚨 <b>ALERTA CRÍTICA SNIPER 06:57:</b> {len(m_list)} puja(s) caducaron SIN ejecutarse "
+                f"(<b>{m_names}</b>). Revisa GitHub Actions / Cron-job.org."
+            )
+
+        pb_tg = summary.get("pending_round_bonus") or {}
+        if int(pb_tg.get("conservative_bonus_eur") or 0) > 0:
+            out.append(
+                f"  💵 Prima pendiente J{pb_tg.get('jornada_num', '?')}: "
+                f"<code>+{int(pb_tg['conservative_bonus_eur']):,} €</code> "
+                f"({esc(str(pb_tg.get('status_label', 'estimada conservadora')))})"
+            )
+
         if summary.get("pre_close_outcomes_today"):
             lines.append("\nDisparo Sniper 06:57 de hoy:")
             for po in summary["pre_close_outcomes_today"]:
@@ -418,6 +448,22 @@ class NotificationHub:
                     f"  • <b>{esc(str(sc['nombre']))}</b> ({esc(str(sc.get('position', '')))}){tag}: "
                     f"0r <code>{b0:,} €</code> · 1r <code>{b1_txt}</code> · ciegas <code>{bb:,} €</code>"
                 )
+
+        if summary.get("sniper_missed_bids"):
+            m_list = summary["sniper_missed_bids"]
+            m_names = ", ".join(esc(str(m.get("nombre", ""))) for m in m_list)
+            out.append(
+                f"\n🚨 <b>ALERTA CRÍTICA SNIPER 06:57:</b> {len(m_list)} puja(s) caducaron SIN ejecutarse "
+                f"(<b>{m_names}</b>). Revisa GitHub Actions / Cron-job.org."
+            )
+
+        pb_tg = summary.get("pending_round_bonus") or {}
+        if int(pb_tg.get("conservative_bonus_eur") or 0) > 0:
+            out.append(
+                f"  💵 Prima pendiente J{pb_tg.get('jornada_num', '?')}: "
+                f"<code>+{int(pb_tg['conservative_bonus_eur']):,} €</code> "
+                f"({esc(str(pb_tg.get('status_label', 'estimada conservadora')))})"
+            )
 
         if summary.get("pre_close_outcomes_today"):
             out.append("\n⚡ <b>Sniper 06:57 de hoy:</b>")
@@ -900,6 +946,7 @@ class NotificationHub:
               <div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;color:#64748b;text-transform:uppercase;">💰 Tesorería</div>
               <div style="font-size:16px;font-weight:800;color:#0f172a;margin:5px 0 3px 0;">{start_cash:,} €</div>
               <div style="font-size:12px;color:#475569;margin-bottom:3px;">Proy: <b>{proj_cash:,} €</b>{f' <span style="color:#0284c7;font-size:11px;">({proj_pend_cash:,} € tras OK)</span>' if proj_pend_cash > proj_cash + 10_000 else ''}</div>
+              {f'<div style="font-size:11px;color:#047857;margin-bottom:3px;">💵 Prima J{(summary.get("pending_round_bonus") or {}).get("jornada_num", "?")}: <b>+{int((summary.get("pending_round_bonus") or {}).get("conservative_bonus_eur") or 0):,} €</b></div>' if int((summary.get("pending_round_bonus") or {}).get("conservative_bonus_eur") or 0) > 0 else ''}
               {f'<div style="font-size:11px;color:#475569;margin-bottom:5px;">Puja máx: <b>{eff_max_bid:,} €</b></div>' if eff_max_bid > 0 else ''}
               {solvency_pill}
             </td>
@@ -924,6 +971,21 @@ class NotificationHub:
 
         # Conditional Alerts & Supervisor Card
         alerts_blocks: List[str] = []
+        missed_sn_html = summary.get("sniper_missed_bids") or []
+        if missed_sn_html:
+            ms_li = "".join(
+                f"<li style='margin:3px 0;'><b>{esc(str(m.get('nombre', '')))}</b> "
+                f"(puja ciegas {int(m.get('bid_blind') or 0):,} € · 1 rival {int(m.get('bid_1_rival') or 0):,} €) — "
+                f"<span style='color:#991b1b;'>{esc(str(m.get('execution_detail') or 'Sin ejecutar'))}</span></li>"
+                for m in missed_sn_html
+            )
+            alerts_blocks.append(f"""
+            <div style="background:#fef2f2;border:2px solid #ef4444;border-left:6px solid #b91c1c;border-radius:12px;padding:14px 16px;margin-top:14px;font-size:13px;color:#7f1d1d;">
+              <div style="font-weight:800;font-size:14px;margin-bottom:5px;">🚨 ALERTA CRÍTICA: El Sniper 06:57 NO ejecutó {len(missed_sn_html)} puja(s) armadas hoy</div>
+              <div style="font-size:12px;margin-bottom:6px;">Revisa <b>GitHub Actions → Pre-Market-Close Bid Sniper</b> y el historial de <b>Cron-job.org</b>.</div>
+              <ul style="margin:4px 0 0 0;padding-left:18px;">{ms_li}</ul>
+            </div>
+            """)
         if pending:
             p_rows = "".join(
                 f"<tr>"
