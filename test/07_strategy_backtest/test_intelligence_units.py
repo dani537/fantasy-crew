@@ -442,7 +442,7 @@ def test_sharpe_ratio_nonzero_and_j12_benchmark():
     from src.tools.backtester.scenario_simulator import ScenarioTournamentRunner
 
     suite = BacktestBenchmarkSuite(db_path="./data/warehouse/biwenger_history.db")
-    df_real_standings, _ = suite.load_real_league_benchmarks()
+    df_real_standings, _ = suite.load_real_league_benchmarks(as_of_date="2026-11-12")
     mgr_map = {row["manager"]: row for _, row in df_real_standings.iterrows()}
     assert int(mgr_map["Birra München"]["max_settled_jn"]) >= 12
     assert int(mgr_map["Dani SR"]["j11_partial_points"]) == 0

@@ -9,7 +9,7 @@ on:
   #       3) T_kickoff - 45m  -> FINAL_LINEUP_GUARD (guardia anti-lesión/sanción de última hora del XI MILP)
   #   - Evita 06:30-08:30 UTC para no colisionar con el tracker matinal.
   schedule:
-    - cron: '15,45 9-23 * * *'
+    - cron: '05,25,45 7-23 * * *'
   repository_dispatch:
     types: [tactical-pulse, run-tactical-pulse]
   workflow_dispatch:
@@ -28,7 +28,7 @@ on:
         default: ''
 
 concurrency:
-  group: fantasy-champion-biwenger
+  group: fantasy-champion-market-and-autopilot
   cancel-in-progress: false
 
 permissions:
@@ -37,7 +37,7 @@ permissions:
 jobs:
   tactical-pulse:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
 
     steps:
       - name: 📥 Checkout Repository
@@ -80,6 +80,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID || vars.TELEGRAM_ALLOWED_CHAT_ID }}
           AUTOPILOT_MODE: ${{ vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
+          DEFER_COMPUTER_BIDS_TO_PRE_CLOSE: ${{ vars.DEFER_COMPUTER_BIDS_TO_PRE_CLOSE || 'false' }}
+          LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'auto' }}
+          PRE_CLOSE_BACKUP_SLOTS: ${{ vars.PRE_CLOSE_BACKUP_SLOTS || '2' }}
           FORCE_PHASE: ${{ github.event.inputs.force_phase }}
           APPROVE_ID: ${{ github.event.inputs.approve_decision_id }}
           REJECT_ID: ${{ github.event.inputs.reject_decision_id }}

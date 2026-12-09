@@ -139,6 +139,10 @@ class StandingsPostureController:
         elif (deficit >= 65.0 and rank_i >= 5) or (rank_i >= max(7, int(round(n_mgr * 0.50))) and rounds_s >= 3) or deficit_per_round >= 3.0:
             intensity = _clip(max(deficit / 170.0, deficit_per_round / 7.5), 0.35, 1.0)
             nw_edge = 1.0 if (my_net_worth > leader_net_worth and leader_net_worth > 0) else 0.0
+            # In mature/depleted markets (J8+), prioritize converting idle cash into XI POINTS over speculative hoarding!
+            mature_market = 1.0 if rounds_s >= 8 else 0.0
+            pts_mult = 1.00 + 0.04 * nw_edge + mature_market * (0.14 + 0.14 * intensity)
+            spec_mult = (1.00 + 0.04 * (1.0 - nw_edge)) if mature_market else (1.08 + 0.06 * (1.0 - 0.5 * nw_edge))
             mods = PostureModifiers(
                 posture=POSTURE_CHASER,
                 my_rank=rank_i,
@@ -154,13 +158,17 @@ class StandingsPostureController:
                 clause_alpha_floor_delta_eur=int(-450_000 - 650_000 * intensity),
                 shield_threshold_mult=round(1.06 + 0.08 * intensity, 4),  # Prioritize offense over defensive hoarding
                 credit_usage_mult=round(1.08 + 0.10 * intensity, 4),
-                points_weight_mult=round(1.00 + 0.04 * nw_edge, 4),
-                speculation_weight_mult=round(1.08 + 0.06 * (1.0 - 0.5 * nw_edge), 4),
+                points_weight_mult=round(pts_mult, 4),
+                speculation_weight_mult=round(spec_mult, 4),
                 p_start_floor_delta=round(-0.02 * intensity, 4),
                 clause_timing_preference="HYBRID",
                 rationale=(
                     f"ASYMMETRIC_CHASER (#{rank_i}/{n_mgr}, {gap_to_leader:+.0f} pts vs líder, intensidad {intensity:.2f}): "
-                    "compounding agresivo de patrimonio/EFR, sniping de alto VORP y techo de sobrepuja ampliado."
+                    + (
+                        "despliegue prioritario de caja ociosa en puntos XI (Top-60) y sniping VORP en mercado escaso."
+                        if mature_market
+                        else "compounding agresivo de patrimonio/EFR, sniping de alto VORP y techo de sobrepuja ampliado."
+                    )
                 ),
             )
         # 3) Tactical Press (podium / upper-table contention within striking distance)

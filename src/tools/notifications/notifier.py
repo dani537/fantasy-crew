@@ -276,6 +276,20 @@ class NotificationHub:
             lines.append("\nPujas Autónomas:")
             for b in plan["market_bids"]:
                 lines.append(f"  - {b['nombre']} ({b['position']}): {int(b['amount']):,} € (VM {int(b['market_price']):,} €)")
+        if plan.get("clause_snipes"):
+            lines.append("\nCláusulas Ejecutadas:")
+            for c in plan["clause_snipes"]:
+                lines.append(
+                    f"  - ⚡ {c['nombre']} a {c.get('seller', '')}: {int(c['amount']):,} € (+{float(c.get('delta_xp_xi', 0)):.2f} xP)"
+                )
+        if plan.get("deferred_clause_snipes"):
+            lines.append("\nCláusulas Diferidas a PRE_CLAUSE_LOCK (evitando represalias):")
+            for dc in plan["deferred_clause_snipes"]:
+                h_lock = dc.get("hours_to_lock", "?")
+                lines.append(
+                    f"  - ⏳ {dc['nombre']} a {dc.get('seller', '')}: {int(dc['amount']):,} € "
+                    f"(+{float(dc.get('delta_xp_xi', 0)):.2f} xP · DIFERIDA A PRE_CLAUSE_LOCK, faltan {h_lock}h)"
+                )
         if summary.get("staged_pre_close_bids"):
             lines.append("\nEn la Recámara (disparo automático 06:57 antes del cierre):")
             for sc in summary["staged_pre_close_bids"]:
@@ -291,12 +305,21 @@ class NotificationHub:
                     f"0 riv {b0:,} € | 1 riv {b1_txt} | 2+ riv {b2_txt} | ciegas {bb:,} €"
                 )
         if summary.get("pre_close_outcomes_today"):
-            lines.append("\nDisparo Sniper 06:57 de hoy:")
+            lines.append("\nResultado Sniper 06:57 de hoy:")
             for po in summary["pre_close_outcomes_today"]:
                 amt_po = int(po.get("executed_amount") or 0)
-                amt_s = f" → {amt_po:,} €" if amt_po > 0 else ""
+                amt_s = f" ({amt_po:,} €)" if amt_po > 0 else ""
                 riv_s = f" [{po.get('live_rivals_seen')} riv]" if po.get("live_rivals_seen") else ""
-                lines.append(f"  - {po.get('nombre')}: {po.get('status')}{amt_s}{riv_s} ({po.get('execution_detail', '')})")
+                st_u = str(po.get("status") or "").upper()
+                if st_u == "WON":
+                    lbl_s = f"✅ GANADA{amt_s}"
+                elif st_u == "OUTBID":
+                    w_nm = str(po.get("winner_name") or "").strip()
+                    w_amt = int(po.get("winning_amount") or 0)
+                    lbl_s = f"❌ SUPERADA{amt_s} → ganó {w_nm} ({w_amt:,} €)" if (w_nm and w_amt > 0) else f"❌ SUPERADA{amt_s}"
+                else:
+                    lbl_s = f"{st_u}{amt_s}"
+                lines.append(f"  - {po.get('nombre')}: {lbl_s}{riv_s} — {po.get('execution_detail', '')}")
         if plan.get("preventive_listings"):
             lst = ", ".join(f"{p['nombre']} ({int(p['asking_price']):,}€)" for p in plan["preventive_listings"])
             lines.append(f"\nEscaparate Top-{len(plan['preventive_listings'])} (+5% VM): {lst}")
@@ -447,28 +470,25 @@ class NotificationHub:
                     f"0r <code>{b0:,} €</code> · 1r <code>{b1_txt}</code> · ciegas <code>{bb:,} €</code>"
                 )
 
-        if summary.get("sniper_missed_bids"):
-            m_list = summary["sniper_missed_bids"]
-            m_names = ", ".join(esc(str(m.get("nombre", ""))) for m in m_list)
-            out.append(
-                f"\n🚨 <b>ALERTA CRÍTICA SNIPER 06:57:</b> {len(m_list)} puja(s) caducaron SIN ejecutarse "
-                f"(<b>{m_names}</b>). Revisa GitHub Actions / Cron-job.org."
-            )
-
-        pb_tg = summary.get("pending_round_bonus") or {}
-        if int(pb_tg.get("conservative_bonus_eur") or 0) > 0:
-            out.append(
-                f"  💵 Prima pendiente J{pb_tg.get('jornada_num', '?')}: "
-                f"<code>+{int(pb_tg['conservative_bonus_eur']):,} €</code> "
-                f"({esc(str(pb_tg.get('status_label', 'estimada conservadora')))})"
-            )
-
         if summary.get("pre_close_outcomes_today"):
-            out.append("\n⚡ <b>Sniper 06:57 de hoy:</b>")
+            out.append("\n⚡ <b>Resultado Sniper 06:57 de hoy:</b>")
             for po in summary["pre_close_outcomes_today"]:
                 amt_po = int(po.get("executed_amount") or 0)
-                amt_s = f" → <code>{amt_po:,} €</code>" if amt_po > 0 else ""
-                out.append(f"  • <b>{esc(str(po.get('nombre', '')))}</b>: {esc(str(po.get('status', '')))}{amt_s}")
+                amt_s = f" (<code>{amt_po:,} €</code>)" if amt_po > 0 else ""
+                st_u = str(po.get("status") or "").upper()
+                if st_u == "WON":
+                    badge = f"✅ <b>GANADA</b>{amt_s}"
+                elif st_u == "OUTBID":
+                    w_nm = esc(str(po.get("winner_name") or "").strip())
+                    w_amt = int(po.get("winning_amount") or 0)
+                    badge = (
+                        f"❌ <b>SUPERADA</b>{amt_s} → ganó <i>{w_nm}</i> (<code>{w_amt:,} €</code>)"
+                        if (w_nm and w_amt > 0)
+                        else f"❌ <b>SUPERADA</b>{amt_s}"
+                    )
+                else:
+                    badge = f"{esc(st_u)}{amt_s}"
+                out.append(f"  • <b>{esc(str(po.get('nombre', '')))}</b>: {badge}")
 
         if auto_sales:
             for s in auto_sales:
@@ -503,6 +523,13 @@ class NotificationHub:
                 out.append(f"  ⚡ Cláusula ejecutada: <b>{esc(c['nombre'])}</b> → <code>{int(c['amount']):,} €</code> a {esc(str(c.get('seller', '')))}")
             for sh in (plan.get("defensive_shields") or []):
                 out.append(f"  🛡️ Blindaje ejecutado: <b>{esc(sh['nombre'])}</b> (+<code>{int(sh['recommended_cash_spend']):,} €</code>)")
+        for dc in (plan.get("deferred_clause_snipes") or []):
+            h_lock = dc.get("hours_to_lock", "?")
+            out.append(
+                f"  ⏳ Cláusula diferida a <b>PRE_CLAUSE_LOCK</b> (faltan {esc(str(h_lock))}h): "
+                f"<b>{esc(dc['nombre'])}</b> → <code>{int(dc['amount']):,} €</code> a {esc(str(dc.get('seller', '')))} "
+                f"(+{float(dc.get('delta_xp_xi', 0)):.2f} xP)"
+            )
 
         if listings:
             names_l = ", ".join(f"{esc(p['nombre'])}" for p in listings)
@@ -1114,12 +1141,12 @@ class NotificationHub:
             for c in (plan.get("clause_snipes") or []):
                 _cst = clause_exec_map.get(str(c.get("nombre") or ""), "")
                 _is_def = (_cst == "DEFERRED_TO_PRE_LOCK")
-                _tag = " <span style='background:#fef3c7;color:#92400e;border:1px solid #f59e0b;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;'>DIFERIDA PRE-CIERRE</span>" if _is_def else dry_tag
+                _tag = " <span style='background:#fef3c7;color:#92400e;border:1px solid #f59e0b;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;'>⏳ DIFERIDA A PRE_CLAUSE_LOCK</span>" if _is_def else dry_tag
                 _amt_col = f"<span style='color:#92400e;'>{int(c['amount']):,} € (en espera)</span>" if _is_def else f"-{int(c['amount']):,} €"
                 exec_ops_items.append(
                     f"<tr><td style='padding:6px 0;border-bottom:1px dashed #e2e8f0;font-size:13px;color:#1e293b;'>"
                     f"⚡ <b>Cláusula:</b> {esc(c['nombre'])} a {esc(str(c.get('seller', '')))}{_tag} "
-                    f"<span style='color:#0284c7;font-weight:700;'>(+{c['delta_xp_xi']:.2f} xP)</span></td>"
+                    f"<span style='color:#0284c7;font-weight:700;'>(+{float(c.get('delta_xp_xi', 0)):.2f} xP)</span></td>"
                     f"<td align='right' style='padding:6px 0;border-bottom:1px dashed #e2e8f0;font-size:13px;font-weight:800;color:#dc2626;'>{_amt_col}</td></tr>"
                 )
             for sh in (plan.get("defensive_shields") or []):
@@ -1128,6 +1155,19 @@ class NotificationHub:
                     f"🛡️ <b>Blindaje:</b> {esc(sh['nombre'])}{dry_tag}</td>"
                     f"<td align='right' style='padding:6px 0;border-bottom:1px dashed #e2e8f0;font-size:13px;font-weight:800;color:#4f46e5;'>+{int(sh['recommended_cash_spend']):,} €</td></tr>"
                 )
+        for dc in (plan.get("deferred_clause_snipes") or []):
+            h_lock = dc.get("hours_to_lock", "?")
+            _d_tag = (
+                f" <span style='background:#fef3c7;color:#92400e;border:1px solid #f59e0b;"
+                f"padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;'>"
+                f"⏳ DIFERIDA A PRE_CLAUSE_LOCK (faltan {esc(str(h_lock))}h)</span>"
+            )
+            exec_ops_items.append(
+                f"<tr><td style='padding:6px 0;border-bottom:1px dashed #e2e8f0;font-size:13px;color:#1e293b;'>"
+                f"⏳ <b>Cláusula planificada:</b> {esc(dc['nombre'])} a {esc(str(dc.get('seller', '')))}{_d_tag} "
+                f"<span style='color:#0284c7;font-weight:700;'>(+{float(dc.get('delta_xp_xi', 0)):.2f} xP)</span></td>"
+                f"<td align='right' style='padding:6px 0;border-bottom:1px dashed #e2e8f0;font-size:13px;font-weight:800;color:#92400e;'>{int(dc['amount']):,} € (en espera)</td></tr>"
+            )
 
         ops_ledger_html = (
             f"<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0' style='margin-bottom:12px;'>{''.join(exec_ops_items)}</table>"
@@ -1218,11 +1258,26 @@ class NotificationHub:
                 po_amt = int(po.get("executed_amount") or 0)
                 po_amt_txt = f"{po_amt:,} €" if po_amt > 0 else "—"
                 po_riv = f" ({esc(str(po.get('live_rivals_seen')))} riv)" if po.get("live_rivals_seen") else ""
+                st_u = str(po.get("status") or "").upper()
+                if st_u == "WON":
+                    st_html = f"<span style='color:#15803d;font-weight:700;'>✅ FICHAJE GANADO</span>{po_riv}"
+                elif st_u == "OUTBID":
+                    w_nm = esc(str(po.get("winner_name") or "").strip())
+                    w_amt = int(po.get("winning_amount") or 0)
+                    diff_s = f" (−{w_amt - po_amt:,} €)" if (w_amt > po_amt > 0) else ""
+                    if w_nm and w_amt > 0:
+                        st_html = f"<span style='color:#b91c1c;font-weight:700;'>❌ SUPERADA</span> por <b>{w_nm}</b> ({w_amt:,} €){diff_s}{po_riv}"
+                    else:
+                        st_html = f"<span style='color:#b91c1c;font-weight:700;'>❌ SUPERADA</span>{po_riv}"
+                elif st_u == "EXECUTED":
+                    st_html = f"<span style='color:#1d4ed8;font-weight:700;'>⏳ PENDIENTE 07:03</span>{po_riv}"
+                else:
+                    st_html = f"<span style='color:#475569;'>{esc(st_u)}</span>{po_riv}"
                 return (
                     f"<tr>"
                     f"<td style='padding:6px;border-bottom:1px dashed #e2e8f0;'><b>{esc(str(po.get('nombre', '')))}</b></td>"
                     f"<td style='padding:6px;border-bottom:1px dashed #e2e8f0;font-size:11.5px;color:#334155;'>"
-                    f"{esc(str(po.get('status', '')))}{po_riv}</td>"
+                    f"{st_html}</td>"
                     f"<td align='right' style='padding:6px;border-bottom:1px dashed #e2e8f0;font-weight:700;color:#0f172a;'>"
                     f"{po_amt_txt}</td>"
                     f"</tr>"
@@ -1230,7 +1285,7 @@ class NotificationHub:
             po_rows = "".join(_po_row(po) for po in po_list)
             pre_close_today_html = f"""
           <div style="font-size:12px;font-weight:800;color:#1d4ed8;text-transform:uppercase;letter-spacing:0.05em;margin:10px 0 6px 0;">
-            ⚡ Ejecutado hoy a las 06:57 (Sniper Pre-Cierre)
+            ⚡ Ejecutado hoy a las 06:57 (Sniper Pre-Cierre) · resolución 07:03
           </div>
           <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="font-size:12px;margin-bottom:14px;">
             {po_rows}

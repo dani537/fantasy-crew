@@ -46,6 +46,58 @@ OFFICIAL_FORMATIONS: List[Tuple[str, int, int, int]] = [
 LINES = ("GK", "DF", "MF", "FW")
 
 
+VALID_OUTFIELD_FORMATIONS = frozenset({
+    (3, 4, 3),
+    (3, 5, 2),
+    (4, 3, 3),
+    (4, 4, 2),
+    (4, 5, 1),
+    (5, 3, 2),
+    (5, 4, 1),
+})
+
+
+def compute_formation_flexible_xi_floor(lineup_slots: List[Dict[str, Any]]) -> Dict[str, float]:
+    """
+    Computes the TRUE marginal Starting-XI replacement floor for each position (`GK/DF/MF/FW`),
+    accounting for legal Biwenger formation shifts!
+
+    Example: If a squad plays 4-3-3 with only 2 natural MFs (`Güler 7.5, Soriano 5.5`) + a
+    multipos FW (`Berenguer 5.5`) while fielding weak fillers (`Mandi 2.5` in DF, `Robbie Ure 2.2`
+    in FW), adding a Top-60 MF allows shifting to `3-4-3` or `4-4-2` and benching the `2.2 xP`
+    filler — so the true marginal MF floor is `2.2 xP`, NOT `5.5 xP`!
+    """
+    slots_by_line: Dict[str, List[float]] = {"GK": [], "DF": [], "MF": [], "FW": []}
+    for sl in (lineup_slots or []):
+        ln = str(sl.get("linea", "") or "").upper()
+        if ln in slots_by_line:
+            slots_by_line[ln].append(float(sl.get("xp", 0.0)))
+
+    floors: Dict[str, float] = {
+        "GK": min(slots_by_line["GK"]) if slots_by_line["GK"] else 0.0,
+        "DF": min(slots_by_line["DF"]) if slots_by_line["DF"] else 0.0,
+        "MF": min(slots_by_line["MF"]) if slots_by_line["MF"] else 0.0,
+        "FW": min(slots_by_line["FW"]) if slots_by_line["FW"] else 0.0,
+    }
+    outfield = ("DF", "MF", "FW")
+    cur_counts = (len(slots_by_line["DF"]), len(slots_by_line["MF"]), len(slots_by_line["FW"]))
+    if sum(cur_counts) != 10:
+        return floors
+
+    for p_idx, pos in enumerate(outfield):
+        cand_floors = [floors[pos]]
+        for o_idx, other in enumerate(outfield):
+            if o_idx == p_idx or not slots_by_line[other]:
+                continue
+            shifted = list(cur_counts)
+            shifted[p_idx] += 1
+            shifted[o_idx] -= 1
+            if tuple(shifted) in VALID_OUTFIELD_FORMATIONS:
+                cand_floors.append(min(slots_by_line[other]))
+        floors[pos] = min(cand_floors)
+    return floors
+
+
 class PortfolioOptimizer:
     """Exact MILP & Quantitative Strategy Decision Engine (Fantasy Champion v3)."""
 
@@ -630,6 +682,9 @@ class PortfolioOptimizer:
         llm_overrides: Optional[Dict[str, Any]] = None,
         compute_pre_close_ladders: bool = False,
         pending_round_bonus_eur: float = 0.0,
+        pending_bonus_expected_payout_ts: Optional[str] = None,
+        allow_routine_sales: bool = True,
+        allow_solvency_sales: bool = True,
     ) -> Dict[str, Any]:
         """
         Full daily autonomous decision cycle:
@@ -775,7 +830,7 @@ class PortfolioOptimizer:
 
         # Compute realistic bench backup xP per line (`GK`, `DF`, `MF`, `FW`)
         bench_xp_by_line: Dict[str, float] = {"GK": 0.0, "DF": 2.2, "MF": 2.4, "FW": 2.2}
-        if sq_pids:
+        if sq_pids and allow_routine_sales:
             b_vals_map: Dict[str, List[float]] = {ln: [] for ln in LINES}
             for pid, pos_s in zip(sq_pids, sq_pos):
                 if pid in core_xi_ids:
@@ -793,7 +848,7 @@ class PortfolioOptimizer:
         theses_rows: List[Dict[str, Any]] = []
 
         # Evaluate Asset Role & Multi-Round Hold-vs-Sell NPV for every owned player
-        if sq_pids:
+        if sq_pids and allow_routine_sales:
             pt_shadow = max(65_000.0, float(self.rules.bonus_per_point_eur) * 1.7, eff_pt_val)
             for pid, pos_s, nom_s, eq_s, est_s, pr_raw, sub_raw, cl_raw, acq_s, pc_raw in zip(
                 sq_pids, sq_pos, sq_nom, sq_eq, sq_est, sq_pr, sq_sub, sq_cl, sq_acq, sq_pc
@@ -896,7 +951,7 @@ class PortfolioOptimizer:
         hold_decay_eur = int(getattr(arch, "hold_decay_penalty_eur", 80_000) if arch else 80_000)
         is_in_round_active = bool(phase_ctx is not None and getattr(phase_ctx, "phase_name", "") == "IN_ROUND_ACTIVE")
 
-        if sq_pids:
+        if sq_pids and allow_routine_sales:
             # Build strictly actionable market board alternatives (excluding unaffordable/troll rival showcase prices
             # like 3x VM asks, low-starter bench fluff, blacklisted/self-sold targets, and own listings)
             sq_val_init = float(sum(safe_num(p, 0.0) for p in sq_pr))
@@ -1264,14 +1319,14 @@ class PortfolioOptimizer:
         remaining_offers = {k: v for k, v in offers.items() if k not in sold_ids}
         core_pillar_ids = {pid for pid, rl in role_by_pid.items() if rl == "FRANCHISE_CORE"}
 
-        # Step 2: Joint MILP Starting XI (+ Mandatory Solvency when `must_be_solvent`)
+        # Step 2: Joint MILP Starting XI (+ Mandatory Solvency when `must_be_solvent` and `allow_solvency_sales`)
         milp_sol = self.solve_joint_lineup_and_solvency_milp(
             squad_df=remaining_sq,
             xp_table=xp_table,
             efr_map=efr_map,
             current_cash=working_cash,
-            must_be_solvent=must_be_solvent,
-            offer_map=remaining_offers,
+            must_be_solvent=(must_be_solvent and bool(allow_solvency_sales)),
+            offer_map=(remaining_offers if allow_solvency_sales else {}),
             sell_locked_ids=locked_sell,
             untouchable_ids=untouchables,
             core_pillar_ids=core_pillar_ids,
@@ -1290,13 +1345,8 @@ class PortfolioOptimizer:
             kept_theses = [t for t in theses_rows if int(t["player_id"]) not in sold_ids]
             memory_ledger.update_squad_theses(kept_theses, current_date=current_date)
 
-        # Compute XI floor xP by position
-        xi_floor_by_pos: Dict[str, float] = {"GK": 2.5, "DF": 3.0, "MF": 3.2, "FW": 3.2}
-        slots_by_line: Dict[str, List[float]] = {"GK": [], "DF": [], "MF": [], "FW": []}
-        for sl in milp_sol["lineup_slots"]:
-            slots_by_line[sl["linea"]].append(float(sl["xp"]))
-        for ln, vals in slots_by_line.items():
-            xi_floor_by_pos[ln] = min(vals) if vals else 0.0
+        # Compute formation-flexible marginal XI floor xP by position (accounts for legal formation shifts!)
+        xi_floor_by_pos = compute_formation_flexible_xi_floor(milp_sol["lineup_slots"])
 
         # Step 3: Safe Credit-Leveraged Purchasing Power Bounded by Top-K (`<= 5`) Listable Non-Core Collateral!
         rem_squad_value = float(pd.to_numeric(final_sq["precio"], errors="coerce").fillna(0).sum()) if not final_sq.empty else 0.0
@@ -1564,6 +1614,7 @@ class PortfolioOptimizer:
             top_rival_managers=top_rivals,
             remaining_rounds=max(1, 38 - current_jn + 1),
             macro_phase=str(macro_ctx.get("phase", "")),
+            points_weight_mult=float(posture_mods.points_weight_mult),
         )
 
         clause_actions: List[Dict[str, Any]] = []
@@ -1576,6 +1627,7 @@ class PortfolioOptimizer:
                 "seller": ct["victim_manager"],
                 "market_price": ct["market_price"],
                 "amount": ct["clause_amount"],
+                "clause_ratio": ct.get("clause_ratio", round(ct["clause_amount"] / max(1.0, float(ct["market_price"])), 2)),
                 "efr_72h": ct["efr_72h"],
                 "xp_best": ct["xp_best"],
                 "delta_xp_xi": ct["delta_xp_xi"],
@@ -1745,10 +1797,39 @@ class PortfolioOptimizer:
                                 )
                             else:
                                 dt_s = pd.to_datetime(cal_s["fecha_hora"].astype(str).str[:19], errors="coerce")
-                            fut_dts = dt_s.dropna()
-                            fut_dts = fut_dts[fut_dts > settle_dt]
-                            if not fut_dts.empty:
-                                next_after_settle = fut_dts.min()
+                            # Compute true round/sub-round FIRST kickoffs (NOT individual Sat/Sun games of an already-started Friday round!)
+                            cal_s = cal_s.assign(_ko_dt=dt_s).dropna(subset=["_ko_dt"])
+                            round_first_kos: List[pd.Timestamp] = []
+                            if "jornada_num" in cal_s.columns:
+                                for _, grp in cal_s.groupby(pd.to_numeric(cal_s["jornada_num"], errors="coerce").dropna().astype(int)):
+                                    g_dts = sorted(grp["_ko_dt"].tolist())
+                                    if not g_dts:
+                                        continue
+                                    # Split multi-month rounds (e.g. Supercopa J23: Dec vs Feb) into distinct kickoff clusters (gap >= 7d)
+                                    cluster_start = g_dts[0]
+                                    prev_dt = g_dts[0]
+                                    for d_cur in g_dts[1:]:
+                                        if (d_cur - prev_dt).total_seconds() >= 7 * 86400:
+                                            round_first_kos.append(cluster_start)
+                                            cluster_start = d_cur
+                                        prev_dt = d_cur
+                                    round_first_kos.append(cluster_start)
+                            else:
+                                # Fallback without jornada_num: cluster matches separated by >= 4 days
+                                all_dts = sorted(cal_s["_ko_dt"].tolist())
+                                if all_dts:
+                                    cluster_start = all_dts[0]
+                                    prev_dt = all_dts[0]
+                                    for d_cur in all_dts[1:]:
+                                        if (d_cur - prev_dt).total_seconds() >= 4 * 86400:
+                                            round_first_kos.append(cluster_start)
+                                            cluster_start = d_cur
+                                        prev_dt = d_cur
+                                    round_first_kos.append(cluster_start)
+
+                            fut_round_kos = [ko for ko in round_first_kos if ko > settle_dt]
+                            if fut_round_kos:
+                                next_after_settle = min(fut_round_kos)
                                 days_settle_to_ko = max(0, (next_after_settle.normalize() - settle_dt.normalize()).days)
                                 is_ko_at_settlement = (days_settle_to_ko == 0)
                         except Exception:
@@ -1764,6 +1845,7 @@ class PortfolioOptimizer:
                 s_lev = float(np.clip(s_base_lev * eff_credit_aggr, 0.44, 0.96))
                 settle_safe_debt_cap = float(computed_top_k_collateral * s_lev)
 
+            settle_pending_bonus = 0.0 if is_ko_at_settlement else max(0.0, float(pending_round_bonus_eur or 0.0))
             settlement_context = {
                 "close_date": settle_dt.strftime("%Y-%m-%d"),
                 "until_ts": int(settle_ts_unix),
@@ -1771,6 +1853,8 @@ class PortfolioOptimizer:
                 "days_settlement_to_kickoff": int(days_settle_to_ko),
                 "safe_debt_cap": int(round(settle_safe_debt_cap)),
                 "reserve_buf": int(round(eff_reserve_buf)),
+                "pending_round_bonus_eur": int(round(settle_pending_bonus)),
+                "pending_bonus_expected_payout_ts": str(pending_bonus_expected_payout_ts or ""),
                 "max_bids_allowed": int(max_bids_allowed),
                 "team_max_size": int(legal_cap),
                 "archetype": str(getattr(arch, "archetype_id", StrategySettings.ACTIVE_ARCHETYPE) if arch else StrategySettings.ACTIVE_ARCHETYPE),

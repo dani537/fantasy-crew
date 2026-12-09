@@ -213,10 +213,30 @@ class BiwengerMarketActions:
         }
         return self._execute("pay_clause", "POST", f"{API_BASE}/offers", payload, critical=True)
 
-    def raise_clause(self, player_id: int, increment_eur: int) -> Dict[str, Any]:
-        """Defensive shield: invests cash to raise our own player's clause (`clauseIncrement=1`)."""
-        payload = {"amount": int(increment_eur)}
-        return self._execute("raise_clause", "PUT", f"{API_BASE}/players/{int(player_id)}/clause", payload, critical=True)
+    def raise_clause(
+        self,
+        player_id: int,
+        increment_eur: int,
+        current_invested_eur: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        Defensive shield: invests cash to raise our own player's clause (`clauseIncrement=1`).
+        Official Biwenger endpoint (verified in `market-module.js`):
+          `PUT /api/v2/owners/player/{id}/clause` with body `{"amount": total_invested_eur}`
+        where `amount` is the CUMULATIVE invested total (`current_invested_eur + increment_eur`).
+        """
+        inc = int(increment_eur)
+        cur_inv = max(0, int(current_invested_eur or 0))
+        new_total = cur_inv + inc
+        if inc <= 0 or new_total <= cur_inv:
+            return self._audit(
+                "raise_clause",
+                {"player": int(player_id), "increment_eur": inc, "current_invested_eur": cur_inv, "amount": new_total},
+                "BLOCKED_NON_INCREASING_CLAUSE",
+                detail=f"new_total ({new_total}) must be strictly greater than current_invested_eur ({cur_inv})",
+            )
+        payload = {"amount": int(new_total)}
+        return self._execute("raise_clause", "PUT", f"{API_BASE}/owners/player/{int(player_id)}/clause", payload, critical=True)
 
     def set_lineup(self, formation: str, ordered_player_ids: List[int]) -> Dict[str, Any]:
         payload = {"formation": formation, "player_ids": [int(p) for p in ordered_player_ids]}

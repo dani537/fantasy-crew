@@ -807,6 +807,90 @@ class TestEmailNotificationsAndVisuals(unittest.TestCase):
         self.assertIn("ALERTA CRÍTICA", plain)
         self.assertIn("ALERTA CRÍTICA SNIPER 06:57", tg)
 
+    def test_reconciled_sniper_won_and_outbid_badges_and_narrator_guardrail(self):
+        """Bloque 4: verifies WON / OUTBID badges render accurately and narrator prompts forbid fake wins."""
+        from src.tools.notifications.football_narrators import build_chronicle_prompts, FOOTBALL_NARRATORS
+
+        summary = _sample_cycle_summary()
+        summary["pre_close_outcomes_today"] = [
+            {
+                "nombre": "Camavinga", "status": "OUTBID", "live_rivals_seen": "2+",
+                "executed_amount": 2_677_215, "winner_name": "Joan GM", "winning_amount": 5_009_999,
+                "execution_detail": "Puja superada por Joan GM (5,009,999 €)",
+            },
+            {
+                "nombre": "Robbie Ure", "status": "WON", "live_rivals_seen": "0",
+                "executed_amount": 1_454_958, "winner_name": "Dani SR", "winning_amount": 1_454_958,
+                "execution_detail": "Fichaje ganado a las 07:03",
+            },
+        ]
+        html_out = NotificationHub._build_email_html(
+            summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING", inline_cids=set()
+        )
+        plain = NotificationHub._build_plain_text(
+            summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING"
+        )
+        tg = NotificationHub._build_telegram_html(
+            summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING"
+        )
+        for out in (html_out, plain, tg):
+            self.assertIn("Camavinga", out)
+            self.assertIn("SUPERADA", out)
+            self.assertIn("Joan GM", out)
+            self.assertIn("5,009,999 €", out)
+            self.assertIn("Robbie Ure", out)
+            self.assertIn("GANAD", out)
+
+        es_persona = next(n for n in FOOTBALL_NARRATORS if n.language == "es")
+        ca_persona = next(n for n in FOOTBALL_NARRATORS if n.language == "ca")
+        sys_es, _ = build_chronicle_prompts(es_persona, {"pre_close_outcomes": "Camavinga: PUJA PERDIDA"}, "MORNING_FULL")
+        sys_ca, _ = build_chronicle_prompts(ca_persona, {"pre_close_outcomes": "Camavinga: PUJA PERDIDA"}, "MORNING_FULL")
+        self.assertIn("PUJA PERDIDA", sys_es)
+        self.assertIn("PUJA PERDIDA", sys_ca)
+
+    def test_hardening_deferred_clause_cash_visibility_and_telegram_dedup(self):
+        """Bugs #9 & #15: deferred clauses don't deduct from morning cash/bids, render visibly in Email/TG/Plain, and TG doesn't duplicate pending bonus or sniper alerts."""
+        from src.tools.coach_analytic.guardrails import validate_autopilot_plan_v2
+
+        plan = {
+            "starting_cash": 10_000_000.0,
+            "clauses_open": True,
+            "is_kickoff_day": False,
+            "can_use_credit_leverage": True,
+            "all_sales": [], "routine_sales": [], "solvency_sales": [],
+            "clause_snipes": [
+                {"player_id": 555, "nombre": "Kang-in Lee", "seller": "RivalA", "amount": 9_000_000, "delta_xp_xi": 2.4},
+            ],
+            "market_bids": [
+                {"player_id": 888, "nombre": "TargetMorning", "amount": 4_000_000, "win_prob_est": 0.70},
+            ],
+            "defensive_shields": [], "preventive_listings": [],
+        }
+        val = validate_autopilot_plan_v2(
+            plan=plan, squad_value=50_000_000.0, unlocked_collateral=10_000_000.0,
+            auto_execute_clauses=True, deferred_clause_pids={555},
+        )
+        self.assertEqual(val["projected_cash"], 10_000_000.0, "Deferred clause MUST NOT deduct from morning projected_cash!")
+        self.assertEqual(len(val["approved_plan"]["market_bids"]), 1, "Deferred clause MUST NOT starve morning market bids!")
+
+        # Deferred clause renders in HTML, Plain Text, and Telegram; pending bonus & sniper missed render EXACTLY ONCE in Telegram
+        summary = _sample_cycle_summary()
+        summary["plan"]["deferred_clause_snipes"] = [
+            {"player_id": 555, "nombre": "Kang-in Lee", "seller": "RivalA", "amount": 9_000_000, "delta_xp_xi": 2.4, "hours_to_lock": 12.5}
+        ]
+        summary["pending_round_bonus"] = {"jornada_num": 15, "conservative_bonus_eur": 2_148_000, "status_label": "J15"}
+        summary["sniper_missed_bids"] = [{"nombre": "Gorrotxategi", "player_id": 37897, "bid_blind": 1_500_000}]
+        html_out = NotificationHub._build_email_html(summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING", inline_cids=set())
+        plain = NotificationHub._build_plain_text(summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING")
+        tg = NotificationHub._build_telegram_html(summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING")
+
+        for out in (html_out, plain, tg):
+            self.assertIn("Kang-in Lee", out)
+            self.assertIn("PRE_CLAUSE_LOCK", out)
+            self.assertIn("12.5", out)
+        self.assertEqual(tg.count("2,148,000 €"), 1, "pending_round_bonus must NOT appear twice in Telegram!")
+        self.assertEqual(tg.count("ALERTA CRÍTICA SNIPER 06:57"), 1, "sniper_missed_bids must NOT appear twice in Telegram!")
+
 
 if __name__ == "__main__":
     unittest.main()

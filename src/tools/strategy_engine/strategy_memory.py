@@ -1227,14 +1227,37 @@ class StrategyMemoryLedger:
     # ------------------------------------------------------------------ #
     # 5. Dynamic Trigger Idempotency (`Eventos_Jornada`)
     # ------------------------------------------------------------------ #
-    def has_round_event_fired(self, event_key: str) -> bool:
+    def get_decision_by_id(self, decision_id: str) -> Optional[Dict[str, Any]]:
+        clean_id = str(decision_id or "").strip().upper()
+        if not clean_id:
+            return None
         conn = self._connect()
         try:
-            cur = conn.cursor()
-            cur.execute("SELECT 1 FROM Eventos_Jornada WHERE event_key=?", (str(event_key),))
-            return cur.fetchone() is not None
+            df = pd.read_sql_query(
+                "SELECT * FROM Decisiones_Pendientes WHERE UPPER(decision_id)=? LIMIT 1",
+                conn,
+                params=(clean_id,),
+            )
+            return dict(df.iloc[0]) if not df.empty else None
         except Exception:
-            return False
+            return None
+        finally:
+            self._close_if_disk(conn)
+
+    def has_round_event_fired(self, event_key: str) -> bool:
+        return self.get_round_event(event_key) is not None
+
+    def get_round_event(self, event_key: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            df = pd.read_sql_query(
+                "SELECT * FROM Eventos_Jornada WHERE event_key=? LIMIT 1",
+                conn,
+                params=(str(event_key),),
+            )
+            return dict(df.iloc[0]) if not df.empty else None
+        except Exception:
+            return None
         finally:
             self._close_if_disk(conn)
 
@@ -1732,11 +1755,12 @@ class StrategyMemoryLedger:
         self,
         close_date: Optional[str] = None,
         now_unix: Optional[int] = None,
+        expire_past: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         Returns ARMED cartridges ordered by `priority_rank ASC`.
         Automatically reconciles any manual Sheets edits (`CANCELAR`/`RECHAZAR`/`NO` -> `CANCELLED_BY_USER`)
-        and expires past cartridges whose `until_ts < now_unix - 120`.
+        and (when `expire_past=True`) expires past cartridges whose `until_ts < now_unix - 120`.
         """
         conn = self._connect()
         changed = False
@@ -1752,7 +1776,7 @@ class StrategyMemoryLedger:
             if (cur.rowcount or 0) > 0:
                 changed = True
 
-            if now_unix is not None and int(now_unix) > 0:
+            if expire_past and now_unix is not None and int(now_unix) > 0:
                 cur_exp = conn.execute(
                     """
                     UPDATE Pujas_Recamara

@@ -111,7 +111,9 @@ class FastDeltaRefresh:
             "team_name": team_name,
             "score_id": score_id,
             "balance": balance,
-            "owned_players_meta": {},       # str(pid) -> {purchase_price, acquired_ts, clause, clause_locked_until}
+            "owned_players_meta": {},       # str(pid) -> {purchase_price, acquired_ts, clause, clause_locked_until, invested}
+            "live_league_owners": {},       # str(pid) -> {owner_id, owner_name, clause, purchase_price, acquired_ts, clause_locked}
+            "rival_clause_locked_ids": [],  # list[int] of rival players inside post-purchase clause immunity window
             "current_lineup_ids": [],
             "currently_listed_pids": [],    # list[int] of our own players currently listed on market
             "waiting_offers_by_pid": {},    # str(pid) -> {offer_id, amount, from_id, from_name, is_rival, ...}
@@ -230,14 +232,25 @@ class FastDeltaRefresh:
                         own = p.get("owner") or {}
                         acq_ts = int(own.get("date", 0) or 0)
                         lock_until = int(own.get("clauseLockedUntil", 0) or 0)
+                        sell_lock_until = int(own.get("lockedUntil", 0) or 0)
+                        try:
+                            from src.tools.strategy_engine.league_rules import LeagueRulesEngine as _LRE_u
+                            _days_for_sale = max(1, int(getattr(_LRE_u.load(), "days_for_sale", 1) or 1))
+                        except Exception:
+                            _days_for_sale = 1
+                        is_sell_locked = bool(
+                            (sell_lock_until > now_unix)
+                            or (acq_ts > 0 and (now_unix - acq_ts) < (_days_for_sale * 86400))
+                        )
                         result["owned_players_meta"][str(pid)] = {
                             "purchase_price": int(own.get("price", 0) or 0),
                             "acquired_date": (
                                 datetime.datetime.fromtimestamp(acq_ts).strftime("%Y-%m-%d")
                                 if acq_ts > 0 else ""
                             ),
-                            "sell_locked": bool(acq_ts > 0 and (now_unix - acq_ts) < 86400),
+                            "sell_locked": is_sell_locked,
                             "clause": int(own.get("clause", 0) or 0),
+                            "invested": int(own.get("invested", 0) or 0),
                             "clause_locked": bool(lock_until > now_unix),
                             "clause_locked_until": lock_until,
                         }
@@ -525,6 +538,57 @@ class FastDeltaRefresh:
             except Exception as e_l:
                 print(f"⚠️ FastDeltaRefresh /league warning: {e_l}")
 
+            # Call C2: Lightweight 1-call /api/v2/owners/league/clause for 100% live rival owners, clauses & 5-day locks
+            try:
+                from src.tools.strategy_engine.league_rules import LeagueRulesEngine as _LRE_cl
+                _cl_delay_days = max(1, int(getattr(_LRE_cl.load(), "clause_activation_delay_days", 5) or 5))
+                r_cl = auth.session.get(
+                    f"{API_BASE}/owners/league/clause",
+                    headers=hdrs,
+                    timeout=12,
+                )
+                rem_cl = r_cl.headers.get("x-rate-limit-remaining")
+                if rem_cl and str(rem_cl).isdigit():
+                    result["rate_limit_remaining"] = int(rem_cl)
+                if r_cl.status_code == 200:
+                    cl_items = r_cl.json().get("data") or []
+                    rival_cl_locked: List[int] = []
+                    for item in cl_items:
+                        if not isinstance(item, dict):
+                            continue
+                        cpid = int(item.get("id", 0) or 0)
+                        own_c = item.get("owner") if isinstance(item.get("owner"), dict) else {}
+                        u_c = own_c.get("user") if isinstance(own_c.get("user"), dict) else {}
+                        ouid = int(u_c.get("id", 0) or 0)
+                        oname = str(u_c.get("name", "") or "").strip()
+                        if cpid <= 0 or not oname:
+                            continue
+                        c_clause = int(own_c.get("clause", 0) or 0)
+                        c_price = int(own_c.get("price", 0) or 0)
+                        c_date = int(own_c.get("date", 0) or 0)
+                        c_locked = bool(c_date > 0 and (now_unix - c_date) < (_cl_delay_days * 86400))
+                        result["live_league_owners"][str(cpid)] = {
+                            "owner_id": ouid,
+                            "owner_name": oname,
+                            "clause": c_clause,
+                            "purchase_price": c_price,
+                            "acquired_ts": c_date,
+                            "clause_locked": c_locked,
+                            "clause_unlocked": (not c_locked),
+                        }
+                        if ouid > 0 and oname not in result["manager_id_by_name"]:
+                            result["manager_id_by_name"][oname] = ouid
+                        is_rival_owner = (
+                            (team_id > 0 and ouid > 0 and ouid != team_id)
+                            or (team_name and oname.strip().lower() != team_name.strip().lower())
+                        )
+                        if c_locked and is_rival_owner:
+                            rival_cl_locked.append(cpid)
+                    result["rival_clause_locked_ids"] = sorted(set(rival_cl_locked))
+                    result["live_league_owners_complete"] = True
+            except Exception as e_cl:
+                print(f"⚠️ FastDeltaRefresh /owners/league/clause warning: {e_cl}")
+
             # Call D: Lightweight /api/v2/league/{id}/board?limit=40&offset=0 for Liga News Bulletin
             result["league_bulletin"] = self._build_league_bulletin(
                 auth=auth,
@@ -754,6 +818,7 @@ class FastDeltaRefresh:
         # 2. Live /api/v2/league/{id}/board feed (with SQLite fallback if offline)
         clauses: List[Dict[str, Any]] = []
         manager_deals: List[Dict[str, Any]] = []
+        today_market_auctions: List[Dict[str, Any]] = []
         clause_shields: List[Dict[str, Any]] = []
         position_changes: List[Dict[str, Any]] = []
         latest_round: Dict[str, Any] = {}
@@ -794,8 +859,12 @@ class FastDeltaRefresh:
                     ),
                     None,
                 )
+                import re as _re_rn
+                _m_rn = _re_rn.search(r"(\d+)", rnd_name)
                 latest_round = {
                     "round_name": rnd_name,
+                    "jornada_num": int(_m_rn.group(1)) if _m_rn else 0,
+                    "date_ts": ts,
                     "top_scorer_name": str((best_r or {}).get("user", {}).get("name") or "") if isinstance(best_r, dict) else "",
                     "top_points": int((best_r or {}).get("points", 0) or 0) if isinstance(best_r, dict) else 0,
                     "top_bonus": int((best_r or {}).get("bonus", 0) or 0) if isinstance(best_r, dict) else 0,
@@ -877,9 +946,27 @@ class FastDeltaRefresh:
                         ),
                         default=0,
                     )
-                    inv_me = (team_id > 0 and to_id == team_id)
+                    my_bid_in_board = (
+                        any(int((b.get("user") or {}).get("id", 0) or 0) == team_id for b in bids)
+                        if team_id > 0
+                        else False
+                    )
+                    inv_me = (team_id > 0 and (to_id == team_id or my_bid_in_board))
+                    pi = _pinfo(ent.get("player"))
+                    if age_h is None or age_h <= 28.0:
+                        today_market_auctions.append({
+                            **pi,
+                            "winner_id": to_id,
+                            "winner_name": to_name,
+                            "amount": amt,
+                            "bid_count": len(bids),
+                            "runner_up_amount": runner_up,
+                            "date_iso": date_iso,
+                            "hours_ago": age_h,
+                            "my_bid_in_board": my_bid_in_board,
+                            "involves_me": inv_me,
+                        })
                     if amt >= 1_200_000 or len(bids) >= 2 or inv_me:
-                        pi = _pinfo(ent.get("player"))
                         manager_deals.append({
                             "deal_type": "MARKET_AUCTION",
                             **pi,
@@ -890,6 +977,7 @@ class FastDeltaRefresh:
                             "runner_up_amount": runner_up,
                             "date_iso": date_iso,
                             "hours_ago": age_h,
+                            "my_bid_in_board": my_bid_in_board,
                             "involves_me": inv_me,
                         })
 
@@ -1014,6 +1102,7 @@ class FastDeltaRefresh:
         return {
             "clauses": clauses[:6],
             "manager_deals": manager_deals[:6],
+            "today_market_auctions": today_market_auctions,
             "clause_shields": clause_shields[:4],
             "position_changes": position_changes[:4],
             "latest_round": latest_round,
@@ -1076,6 +1165,29 @@ class FastDeltaRefresh:
                 df["clausula_actual"] = df.apply(
                     lambda r: owned_meta.get(str(int(r["player_id"])), {}).get("clause") or r.get("clausula_actual", 0),
                     axis=1,
+                )
+
+        # Overlay 100% live clauseable league ownership & release clauses from GET /api/v2/owners/league/clause.
+        # NOTE: Biwenger's /owners/league/clause returns ONLY players with active (unlocked) clauses; newly bought
+        # (< 5-day clause-locked) players are omitted, so NEVER wipe absent players to "Mercado"!
+        live_owners = delta_state.get("live_league_owners") or {}
+        if live_owners and delta_state.get("is_live"):
+            live_owned_all = {int(k) for k in live_owners.keys() if str(k).isdigit()}
+            my_owned_set = {int(k) for k in (owned_meta or {}).keys() if str(k).isdigit()}
+            present_mask = df["player_id"].isin(live_owned_all)
+            if "propietario_liga" in df.columns:
+                df.loc[present_mask, "propietario_liga"] = df.loc[present_mask, "player_id"].apply(
+                    lambda pid: live_owners.get(str(int(pid)), {}).get("owner_name") or "Mercado"
+                )
+            if "clausula_actual" not in df.columns:
+                df["clausula_actual"] = 0
+            df.loc[present_mask, "clausula_actual"] = df.loc[present_mask, "player_id"].apply(
+                lambda pid: int(live_owners.get(str(int(pid)), {}).get("clause", 0) or 0)
+            )
+            if "precio_compra" in df.columns:
+                rival_owned_mask = present_mask & (~df["player_id"].isin(my_owned_set))
+                df.loc[rival_owned_mask, "precio_compra"] = df.loc[rival_owned_mask, "player_id"].apply(
+                    lambda pid: int(live_owners.get(str(int(pid)), {}).get("purchase_price", 0) or 0)
                 )
 
         return df

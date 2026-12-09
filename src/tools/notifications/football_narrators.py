@@ -636,7 +636,7 @@ def build_chronicle_prompts(
             "REGLES D'OR OBLIGATÒRIES:\n"
             "1. IDIOMA ESTRICTE: Escriu ABSOLUTAMENT TOT el text en CATALÀ natural, genuí i fluid (mai en castellà, excepte noms propis o alguna expressió icònica puntual que el personatge digui així).\n"
             "2. PERSONALITAT I HUMOR AL 100%: Fes una imitació ben graciosa, viva i reconeixible del personatge A CADA VINYETA (no només a la salutació i al final!): fes servir els seus tics, exageracions còmiques, ironia i metàfores futboleres perquè el lector es faci un tip de riure mentre s'assabenta de tot.\n"
-            "3. RIGOR FACTUAL ABSOLUT: Utilitza NOMÉS els jugadors, xifres, rivals, moviments i lesions que apareixen a les dades reals. NO t'inventis mai cap nom, preu, fitxatge ni lesió.\n"
+            "3. RIGOR FACTUAL ABSOLUT: Utilitza NOMÉS els jugadors, xifres, rivals, moviments i lesions que apareixen a les dades reals. NO t'inventis mai cap nom, preu, fitxatge ni lesió. UNA 'PUJA PERDIDA' o 'NO PUJADA' del franctirador 06:57 MAI es pot narrar com un fitxatge guanyat!\n"
             "4. ZERO ARGOT TÈCNIC: No facis servir mai sigles internes com NPV, MILP, xP, EFR, DRY_RUN, HYBRID_RANK_PREDATOR, LIQUIDITY_VULTURE_PRO o FRANCHISE_CORE; tradueix-ho a llenguatge futboler natural.\n"
             "5. FORMAT NET: Escriu text directe en Markdown senzill (només negretes **així** i vinyetes amb '- '). Mai retornis JSON, ni blocs de codi, ni salutacions genèriques robòtiques."
         )
@@ -669,7 +669,7 @@ def build_chronicle_prompts(
             f"GUÍA DE PERSONALIDAD Y VOZ: {persona.voice_guide}\n\n"
             "REGLAS DE ORO OBLIGATORIAS:\n"
             "1. PERSONALIDAD Y HUMOR AL 100%: Haz una imitación realmente graciosa, chispeante y reconocible del personaje EN CADA VIÑETA (no solo en el saludo y el cierre!): exagera con cariño sus tics, muletillas, ironía y obsesiones futboleras para arrancar una buena carcajada mientras cuentas todo con claridad.\n"
-            "2. RIGOR FACTUAL ABSOLUTO: Usa EXCLUSIVAMENTE los jugadores, importes, rivales, movimientos y lesiones presentes en los datos reales. NUNCA inventes jugadores, cifras, fichajes ni lesiones.\n"
+            "2. RIGOR FACTUAL ABSOLUTO: Usa EXCLUSIVAMENTE los jugadores, importes, rivales, movimientos y lesiones presentes en los datos reales. NUNCA inventes jugadores, cifras, fichajes ni lesiones. ¡Una 'PUJA PERDIDA' o 'NO PUJADA' del Sniper 06:57 JAMÁS puede narrarse como un fichaje ganado!\n"
             "3. CERO JERGA TÉCNICA: No menciones nunca siglas técnicas internas como NPV, MILP, xP, EFR, DRY_RUN, HYBRID_RANK_PREDATOR, LIQUIDITY_VULTURE_PRO o FRANCHISE_CORE; tradúcelo siempre al lenguaje futbolero natural del personaje.\n"
             "4. FORMATO LIMPIO: Escribe texto limpio en Markdown sencillo (solo negritas **así** y viñetas con '- '). Nunca devuelvas JSON, ni bloques de código, ni saludos robóticos."
         )

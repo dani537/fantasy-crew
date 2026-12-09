@@ -69,8 +69,13 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
             {"jornada": "Jornada 14", "part": 1, "fecha_hora": "2026-11-26 21:00:00", "estado_partido": "pending"},
         ])
 
-        # Case A: Wednesday Nov 4 at 19:15 (1.75h before Wed 21:00 clause lock) -> Clauses OPEN & in pre-clause-lock window!
-        ph_wed_open = rules.compute_round_phase(pd.Timestamp("2026-11-04 19:15:00"), df_cal)
+        # Case A1: Wednesday Nov 4 at 19:15 (1.75h before Wed 21:00 clause lock) -> Clauses OPEN, NOT yet inside surgical 45m PRE_CLAUSE_LOCK window!
+        ph_wed_early = rules.compute_round_phase(pd.Timestamp("2026-11-04 19:15:00"), df_cal)
+        self.assertTrue(ph_wed_early.clauses_open)
+        self.assertFalse(ph_wed_early.in_pre_clause_lock_window)
+
+        # Case A2: Wednesday Nov 4 at 20:25 (0.58h before Wed 21:00 clause lock) -> Clauses OPEN & INSIDE surgical 45m PRE_CLAUSE_LOCK window!
+        ph_wed_open = rules.compute_round_phase(pd.Timestamp("2026-11-04 20:25:00"), df_cal)
         self.assertTrue(ph_wed_open.clauses_open)
         self.assertTrue(ph_wed_open.in_pre_clause_lock_window)
 
@@ -2228,6 +2233,733 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
             self.assertEqual(m_get.call_count, 2, "poll_once must send explicit ACK getUpdates(offset=501)!")
             self.assertEqual(m_get.call_args_list[1].kwargs["params"]["offset"], 501)
             self.assertEqual(bot.memory.get_telegram_offset(), 501)
+
+    def test_uncorrupted_reports_sync_and_unfinished_purge(self):
+        """Bloque 1: verifies zero-noise /players/ report sync, exact minutes/sofascore/picas, and ghost future purge."""
+        from src.tools.data_extraction.daily_market_tracker import sync_uncorrupted_reports_from_details
+        from src.tools.data_extraction.warehouse import BiwengerWarehouse
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "wh_reports.db")
+            wh = BiwengerWarehouse(db_path=db_p)
+            # Seed calendar: match 5001 finished (J15), match 5999 preview (J16 future!)
+            wh.upsert_table(
+                "Partidos_Calendario",
+                pd.DataFrame([
+                    {"round_id": 4913, "jornada_num": 15, "jornada": "Jornada 15", "part": 1, "match_id": 5001, "estado_partido": "finished"},
+                    {"round_id": 4914, "jornada_num": 16, "jornada": "Jornada 16", "part": 1, "match_id": 5999, "estado_partido": "preview"},
+                ]),
+                pk_cols=["round_id", "match_id"],
+                replace_all=True,
+            )
+            # Seed corrupted Rendimiento_Jornadas: noisy J15 row (pts=11 instead of 8, mins=90 instead of 74) + ghost J16 row!
+            wh.upsert_table(
+                "Rendimiento_Jornadas",
+                pd.DataFrame([
+                    {
+                        "round_id": 4913, "jornada_num": 15, "jornada": "Jornada 15", "part": 1, "match_id": 5001,
+                        "fecha_partido": "2026-12-06 20:00:00", "player_id": 1008, "nombre": "Arda Güler",
+                        "posicion": "Centrocampista", "equipo": "Real Madrid", "rival": "Celta", "condicion": "LOCAL",
+                        "resultado": "2-0", "es_titular": "SÍ", "minutos_jugados": 90, "puntos_biwenger": 11,
+                        "nota_sofascore": "", "picas_as": "", "propietario_en_jornada": "Dani SR", "es_mvp_partido": "SÍ",
+                    },
+                    {
+                        "round_id": 4914, "jornada_num": 16, "jornada": "Jornada 16", "part": 1, "match_id": 5999,
+                        "fecha_partido": "2026-12-13 20:00:00", "player_id": 1008, "nombre": "Arda Güler",
+                        "posicion": "Centrocampista", "equipo": "Real Madrid", "rival": "Alavés", "condicion": "VISITANTE",
+                        "resultado": "", "es_titular": "SÍ", "minutos_jugados": 90, "puntos_biwenger": 0,
+                        "nota_sofascore": "", "picas_as": "", "propietario_en_jornada": "Dani SR", "es_mvp_partido": "NO",
+                    },
+                ]),
+                pk_cols=["match_id", "player_id"],
+                replace_all=True,
+            )
+            details_map = {
+                1008: {
+                    "id": 1008,
+                    "name": "Arda Güler",
+                    "reports": [
+                        {
+                            "home": True,
+                            "match": {
+                                "id": 5001, "date": 1796587200, "status": "finished",
+                                "home": {"id": 1, "name": "Real Madrid", "score": 2},
+                                "away": {"id": 2, "name": "Celta", "score": 0},
+                                "round": {"id": 4913, "name": "Jornada 15"},
+                            },
+                            "events": [{"type": 4, "metadata": 74}],
+                            "points": {"1": 6, "2": 10, "5": 8},
+                            "rawStats": {"minutesPlayed": 74, "picas": 2, "sofascore": 7.9, "goals": 1, "assists": 0, "cleanSheet": True, "price": 20_010_000},
+                        },
+                        {
+                            "home": False,
+                            "match": {
+                                "id": 5999, "date": 1800000000, "status": "preview",
+                                "home": {"id": 3, "name": "Alavés", "score": None},
+                                "away": {"id": 1, "name": "Real Madrid", "score": None},
+                                "round": {"id": 4914, "name": "Jornada 16"},
+                            },
+                            "events": [],
+                            "points": {"5": 0},
+                            "rawStats": {"minutesPlayed": 0},
+                        },
+                    ],
+                }
+            }
+            df_clean = sync_uncorrupted_reports_from_details(
+                details_map=details_map,
+                raw_players={"1008": {"name": "Arda Güler", "position": 3, "price": 20_010_000}},
+                team_map={1: "Real Madrid", 2: "Celta", 3: "Alavés"},
+                score_id=5,
+                warehouse=wh,
+                sync_sheets=False,
+            )
+            self.assertEqual(len(df_clean), 1, "Ghost future J16 row must be purged!")
+            row = df_clean.iloc[0]
+            self.assertEqual(int(row["match_id"]), 5001)
+            self.assertEqual(int(row["puntos_biwenger"]), 8, "Uncorrupted score5 must replace noisy 11")
+            self.assertEqual(int(row["puntos_picas"]), 6)
+            self.assertEqual(int(row["puntos_sofascore"]), 10)
+            self.assertEqual(int(row["minutos_jugados"]), 74)
+            self.assertEqual(int(row["minuto_salida"]), 74)
+            self.assertEqual(float(row["nota_sofascore"]), 7.9)
+            self.assertEqual(row["propietario_en_jornada"], "Dani SR", "League-context metadata must be preserved!")
+            self.assertEqual(row["es_mvp_partido"], "SÍ")
+
+    def test_live_bid_count_post_endpoint_premium_guard_and_recency_auction_model(self):
+        """Bloque 2: verifies Premium-only POST /api/v2/market/bids safety guard and recency decay in AuctionBidModel."""
+        from unittest.mock import MagicMock, patch
+        from src.tools.scheduler.pre_market_close import PreMarketCloseSniper
+        from src.tools.strategy_engine.auction_model import AuctionBidModel
+
+        # 1. Premium/Ultra + marketShowBids guard (never spend credits on basic leagues!)
+        r_prem = LeagueRulesEngine.from_api_payload(
+            {"id": 1, "name": "AZ Finance", "type": "premium", "settings": {"marketShowBids": True}},
+            apply_env_overrides=False,
+        )
+        r_basic = LeagueRulesEngine.from_api_payload(
+            {"id": 2, "name": "Free League", "type": "basic", "settings": {"marketShowBids": True}},
+            apply_env_overrides=False,
+        )
+        r_off = LeagueRulesEngine.from_api_payload(
+            {"id": 3, "name": "Hidden Bids", "type": "premium", "settings": {"marketShowBids": False}},
+            apply_env_overrides=False,
+        )
+        self.assertTrue(r_prem.can_view_bid_count_free)
+        self.assertFalse(r_basic.can_view_bid_count_free)
+        self.assertFalse(r_off.can_view_bid_count_free)
+
+        # 2. PreMarketCloseSniper calls POST /api/v2/market/bids ONLY for armed target_pids when Premium
+        mock_auth = MagicMock()
+        mock_auth.token = "tok"
+        mock_auth.player_info = MagicMock(league_id=1, team_id=2)
+        mock_sess = MagicMock()
+        mock_auth.session = mock_sess
+
+        mkt_resp = MagicMock(status_code=200)
+        mkt_resp.json.return_value = {
+            "data": {
+                "status": {"balance": 10_000_000, "maximumBid": 20_000_000},
+                "sales": [
+                    {"player": {"id": 101}, "price": 2_000_000, "until": 1_800_000_000, "user": None},
+                    {"player": {"id": 102}, "price": 3_000_000, "until": 1_800_000_000, "user": None},
+                    {"player": {"id": 999}, "price": 500_000, "until": 1_800_000_000, "user": None},  # NOT armed!
+                ],
+            }
+        }
+        usr_resp = MagicMock(status_code=200)
+        usr_resp.json.return_value = {"data": {"balance": 10_000_000, "players": [{"id": 50}], "offers": []}}
+        mock_sess.get.side_effect = [mkt_resp, usr_resp]
+
+        def _fake_post(url, headers=None, json=None, timeout=8):
+            resp = MagicMock(status_code=200)
+            pid_q = (json or {}).get("player")
+            resp.json.return_value = {"status": 200, "data": 2 if pid_q == 101 else 0}
+            return resp
+
+        mock_sess.post.side_effect = _fake_post
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "sniper_live_bids.db")
+            with patch.dict(os.environ, {"LIVE_BID_COUNT_ENABLED": "auto"}), \
+                 patch("src.tools.scheduler.pre_market_close.requests.get") as m_cdn:
+                m_cdn.return_value = MagicMock(status_code=200, json=lambda: {"data": {"players": {}}})
+                sniper_prem = PreMarketCloseSniper(
+                    mode="DRY_RUN", db_path=db_p, dry_run=True, session_auth=mock_auth,
+                )
+                sniper_prem.rules = r_prem
+                snap = sniper_prem._fetch_ultra_light_live_snapshot(target_pids={101, 102})
+                self.assertEqual(mock_sess.post.call_count, 2, "Must query POST /market/bids ONLY for armed target_pids (not 999)!")
+                self.assertEqual(snap["comp_sales_by_pid"][101]["raw_bid_count"], 2)
+                self.assertEqual(snap["comp_sales_by_pid"][102]["raw_bid_count"], 0)
+                self.assertIsNone(snap["comp_sales_by_pid"][999]["raw_bid_count"])
+                self.assertTrue(snap["market_has_live_bid_signal"])
+
+                # Basic league MUST NOT call POST /market/bids at all!
+                mock_sess.post.reset_mock()
+                mock_sess.get.side_effect = [mkt_resp, usr_resp]
+                sniper_basic = PreMarketCloseSniper(
+                    mode="DRY_RUN", db_path=db_p, dry_run=True, session_auth=mock_auth,
+                )
+                sniper_basic.rules = r_basic
+                snap_b = sniper_basic._fetch_ultra_light_live_snapshot(target_pids={101, 102})
+                mock_sess.post.assert_not_called()
+                self.assertFalse(snap_b["market_has_live_bid_signal"])
+
+        # 3. Recency decay in AuctionBidModel.fit_causal() adapts to recent inflation regime
+        rows_old = [
+            {"fecha": "2026-08-15", "gano_subasta": "SÍ", "precio_mercado_dia": 3_000_000, "sobrepuja_pct": 1.0, "num_pujadores_subasta": 2}
+            for _ in range(25)
+        ]
+        rows_new = [
+            {"fecha": "2026-12-05", "gano_subasta": "SÍ", "precio_mercado_dia": 3_000_000, "sobrepuja_pct": 14.0, "num_pujadores_subasta": 2}
+            for _ in range(15)
+        ]
+        am = AuctionBidModel()
+        am.fit_causal(pd.DataFrame(rows_old + rows_new))
+        self.assertGreater(
+            am.competition_quantiles["mid"]["1_rival"]["q50"], 0.08,
+            "Recency-weighted fit_causal must reflect recent +14% regime rather than August +1%!",
+        )
+
+    def test_xp_model_v2_gk_away_bonus_split_round_zeroing_and_ridge_calibrator(self):
+        """Bloque 3: verifies GK away > home bonus, split-round J23 zeroing, and causal Ridge calibration."""
+        import numpy as np
+        from src.tools.strategy_engine.xp_model import ExpectedPointsEngine
+
+        xp_eng = ExpectedPointsEngine(multipos_csv_path="__nonexistent__.csv")
+        mkt = pd.DataFrame([
+            {"player_id": 1, "nombre": "GK_Home", "equipo": "TeamA", "posicion": "Portero", "estado": "ok", "precio": 3_500_000, "comuniate_titular": 1},
+            {"player_id": 2, "nombre": "GK_Away", "equipo": "TeamB", "posicion": "Portero", "estado": "ok", "precio": 3_500_000, "comuniate_titular": 1},
+            {"player_id": 3, "nombre": "SplitIdle", "equipo": "TeamNoGame", "posicion": "Centrocampista", "estado": "ok", "precio": 8_000_000, "comuniate_titular": 1},
+        ])
+        cal = pd.DataFrame([
+            {"jornada_num": 23, "part": 1, "local": "TeamA", "visitante": "TeamB", "estado_partido": "pending", "prob_local_1": 0.42, "prob_visitante_2": 0.30},
+        ])
+        out = xp_eng.compute_xp_table(mkt, pd.DataFrame(), cal, target_jornada_num=23).set_index("player_id")
+        # 1. Away GK strictly > Home GK (matches empirical 5.22 away vs 3.68 home in scoreID=5!)
+        self.assertGreater(
+            float(out.loc[2, "match_multiplier"]),
+            float(out.loc[1, "match_multiplier"]) + 0.08,
+            "Away GK must receive positive match multiplier vs Home GK in scoreID=5!",
+        )
+        self.assertGreater(float(out.loc[2, "xp_best"]), float(out.loc[1, "xp_best"]))
+        # 2. Team absent from split-round schedule gets 0.0 xP while preserving xp_healthy > 0
+        self.assertEqual(float(out.loc[3, "xp_best"]), 0.0)
+        self.assertEqual(float(out.loc[3, "p_start"]), 0.0)
+        self.assertGreater(float(out.loc[3, "xp_healthy"]), 3.5)
+
+        # 3. Ridge calibrator corrects systematic upward bias cleanly
+        rng = np.random.default_rng(42)
+        preds = rng.uniform(3.0, 8.0, size=120)
+        actuals = 0.80 * preds + 0.30 + rng.normal(0.0, 0.5, size=120)
+        slope, intercept = xp_eng.fit_causal_calibrator(preds, actuals)
+        self.assertLess(slope, 0.96)
+        cal_preds = slope * preds + intercept
+        self.assertLess(abs(float(np.mean(cal_preds - actuals))), 0.10)
+
+    def test_sniper_reconciliation_won_vs_outbid_and_skipped_cooldown_bid_removal(self):
+        """Bloque 4: verifies Sniper EXECUTED -> WON/OUTBID reconciliation and explicit narrator facts."""
+        from unittest.mock import MagicMock
+        from src.tools.strategy_engine.autopilot import AutopilotRunner
+
+        ap = AutopilotRunner.__new__(AutopilotRunner)
+        ap.mode = "FULL_AUTO"
+        ap.dry_run = True
+        ap.use_live_delta = True
+        ap.memory = MagicMock()
+
+        raw_outcomes = [
+            {"stage_id": "S1", "player_id": 100, "nombre": "Camavinga", "status": "EXECUTED", "executed_amount": 2_677_215, "live_rivals_seen": "BLIND", "execution_detail": "ok"},
+            {"stage_id": "S2", "player_id": 200, "nombre": "Mariano", "status": "EXECUTED", "executed_amount": 2_994_944, "live_rivals_seen": "BLIND", "execution_detail": "ok"},
+            {"stage_id": "S3", "player_id": 300, "nombre": "Robbie Ure", "status": "EXECUTED", "executed_amount": 1_454_958, "live_rivals_seen": "0", "execution_detail": "ok"},
+        ]
+        ctx = {
+            "team_id": 9878097,
+            "team_name": "Dani SR",
+            "squad_df": pd.DataFrame([{"player_id": 300, "nombre": "Robbie Ure"}]),
+            "league_bulletin": {
+                "today_market_auctions": [
+                    {"player_id": 100, "winner_id": 555, "winner_name": "Joan GM", "amount": 5_009_999, "date_iso": "2026-12-08 07:03", "hours_ago": 2.0},
+                    {"player_id": 200, "winner_id": 666, "winner_name": "RusoPoderoso", "amount": 3_155_555, "date_iso": "2026-12-08 07:03", "hours_ago": 2.0},
+                    {"player_id": 300, "winner_id": 9878097, "winner_name": "Dani SR", "amount": 1_454_958, "date_iso": "2026-12-08 07:03", "hours_ago": 2.0},
+                ]
+            },
+        }
+        rec = ap._reconcile_pre_close_outcomes(raw_outcomes, ctx, today_close_iso="2026-12-08")
+        by_nm = {r["nombre"]: r for r in rec}
+        self.assertEqual(by_nm["Camavinga"]["status"], "OUTBID")
+        self.assertEqual(by_nm["Camavinga"]["winner_name"], "Joan GM")
+        self.assertEqual(by_nm["Camavinga"]["winning_amount"], 5_009_999)
+        self.assertEqual(by_nm["Mariano"]["status"], "OUTBID")
+        self.assertEqual(by_nm["Mariano"]["winner_name"], "RusoPoderoso")
+        self.assertEqual(by_nm["Robbie Ure"]["status"], "WON")
+
+    def test_points_first_formation_flexible_xi_floor_clause_groups_and_pre_lock_deferral(self):
+        """Bloque 5: verifies formation-flexible xi_floor, mature chaser points boost, Group D block vs Group B allow."""
+        from src.tools.strategy_engine.portfolio_optimizer import compute_formation_flexible_xi_floor
+        from src.tools.strategy_engine.posture_controller import StandingsPostureController
+        from src.tools.strategy_engine.clause_sniper import ClauseSniper
+
+        # 1. Formation-flexible XI floor: 4-3-3 with strong MFs (5.5..7.5) and weak DF/FW fillers (2.2..2.5)
+        slots_433 = (
+            [{"linea": "GK", "xp": 4.0}]
+            + [{"linea": "DF", "xp": v} for v in (4.5, 4.2, 2.8, 2.5)]
+            + [{"linea": "MF", "xp": v} for v in (7.5, 5.5, 5.5)]
+            + [{"linea": "FW", "xp": v} for v in (5.6, 4.9, 2.2)]
+        )
+        floors = compute_formation_flexible_xi_floor(slots_433)
+        self.assertAlmostEqual(floors["MF"], 2.2, places=2, msg="Adding an MF allows 4-4-2 benching 2.2 FW (or 3-4-3 benching 2.5 DF)!")
+        self.assertAlmostEqual(floors["DF"], 2.2, places=2)
+        self.assertAlmostEqual(floors["FW"], 2.2, places=2)
+        self.assertAlmostEqual(floors["GK"], 4.0, places=2)
+
+        # 2. Mature-market ASYMMETRIC_CHASER boosts points_weight_mult (> 1.15)
+        pc = StandingsPostureController()
+        mods_j15 = pc.compute_modifiers(
+            my_rank=12, total_managers=15, my_points=619, leader_points=864,
+            second_points=815, podium_points=739, rounds_settled=15,
+            my_net_worth=77_300_000, leader_net_worth=109_400_000,
+        )
+        self.assertEqual(mods_j15.posture, "ASYMMETRIC_CHASER")
+        self.assertGreater(mods_j15.points_weight_mult, 1.20)
+        self.assertLessEqual(mods_j15.speculation_weight_mult, 1.05)
+
+        # 3. ClauseSniper blocks Group D trap (Suazo 6.84M @ 2.0x, <5.0/J) while allowing Group B Top-60 MF (Kang-in Lee 12.29M @ 1.75x, 5.9/J)
+        rules = LeagueRulesEngine.load()
+        sniper = ClauseSniper(policy="VALUE_COMPOUND_VORP", rules=rules, league_ratio_cap=2.25)
+        mkt = pd.DataFrame([
+            {"player_id": 801, "nombre": "SuazoTrap", "equipo": "Sevilla", "propietario_liga": "RivalA", "precio": 3_420_000, "subida_24h": 40_000, "clausula_actual": 6_840_000, "media_puntos": "4.8"},
+            {"player_id": 802, "nombre": "KangInElite", "equipo": "Mallorca", "propietario_liga": "RivalB", "precio": 7_020_000, "subida_24h": -20_000, "clausula_actual": 12_290_000, "media_puntos": "5.9"},
+        ])
+        xp_tbl = pd.DataFrame([
+            {"player_id": 801, "best_line": "DF", "natural_pos": "DF", "valid_lines": "DF", "xp_best": 4.6, "xp_healthy": 4.6, "p_start": 0.90, "is_available": True},
+            {"player_id": 802, "best_line": "MF", "natural_pos": "MF", "valid_lines": "MF", "xp_best": 5.9, "xp_healthy": 5.9, "p_start": 0.90, "is_available": True},
+        ])
+        targets = sniper.scan_offensive_targets(
+            df_market_today=mkt,
+            xp_table=xp_tbl,
+            efr_map={801: 90_000.0, 802: -30_000.0},
+            my_manager_name="Dani SR",
+            my_current_xi_floor_by_pos=floors,
+            max_budget=15_500_000.0,
+            idle_cash_eur=15_500_000.0,
+            clauses_open=True,
+            remaining_rounds=23,
+            points_weight_mult=mods_j15.points_weight_mult,
+        )
+        t_ids = [t["player_id"] for t in targets]
+        self.assertNotIn(801, t_ids, "Group D non-elite 2.0x mid-tier trap (>5M€, <5.0/J) must be blocked!")
+        self.assertIn(802, t_ids, "Group B Top-60 MF at 1.75x with 15.5M idle cash and flexible floor must be selected!")
+
+    # =========================================================================
+    # Production Hardening Regression Suite (Bugs #1-#15)
+    # =========================================================================
+
+    def test_hardening_pre_kickoff_solvency_and_final_lineup_guard(self):
+        """Bug #1: PRE_KICKOFF_SOLVENCY routes all debt sales through solvency_sales; FINAL_LINEUP_GUARD keeps 100% owned squad."""
+        rules = LeagueRulesEngine.load()
+        opt = PortfolioOptimizer(rules=rules)
+        squad_rows = []
+        xp_rows = []
+        pos_specs = [("GK", 1), ("DF", 4), ("MF", 4), ("FW", 2), ("MF", 1)]  # 12 players (12th is bench flip)
+        pid_c = 100
+        for pos, cnt in pos_specs:
+            for i in range(cnt):
+                pid_c += 1
+                is_bench = (pid_c == 112)
+                squad_rows.append({
+                    "player_id": pid_c,
+                    "nombre": f"Jug_{pid_c}",
+                    "posicion": {"GK": "Portero", "DF": "Defensa", "MF": "Centrocampista", "FW": "Delantero"}[pos],
+                    "equipo": "Real Sociedad",
+                    "propietario_liga": "Dani SR",
+                    "precio": 3_500_000 if is_bench else 5_000_000,
+                    "subida_24h": -60_000 if is_bench else 10_000,
+                    "estado": "ok",
+                    "clausula_actual": 7_000_000,
+                })
+                xp_rows.append({
+                    "player_id": pid_c, "nombre": f"Jug_{pid_c}", "best_line": pos, "natural_pos": pos,
+                    "valid_lines": pos, "xp_best": 1.2 if is_bench else 5.2, "xp_healthy": 1.2 if is_bench else 5.2,
+                    f"xp_{pos}": 1.2 if is_bench else 5.2, "p_start": 0.40 if is_bench else 0.90, "is_available": True,
+                })
+        sq_df = pd.DataFrame(squad_rows)
+        xp_df = pd.DataFrame(xp_rows)
+        offers = {112: 3_500_000.0}
+        efr_map = {r["player_id"]: (-120_000.0 if r["player_id"] == 112 else 20_000.0) for r in squad_rows}
+
+        # 1. PRE_KICKOFF_SOLVENCY (`allow_routine_sales=False`, `allow_solvency_sales=True`) with -3M cash
+        plan_solv = opt.generate_daily_plan(
+            current_date="2026-12-11", my_manager_name="Dani SR", current_cash=-3_000_000.0,
+            squad_df=sq_df, df_market_all=sq_df, market_listings_df=pd.DataFrame(),
+            xp_table=xp_df, efr_map=efr_map, active_offers_map=offers,
+            is_kickoff_day=True, days_to_kickoff=0,
+            allow_routine_sales=False, allow_solvency_sales=True,
+        )
+        self.assertEqual(len(plan_solv["routine_sales"]), 0, "PRE_KICKOFF_SOLVENCY must NOT hide debt sales in routine_sales!")
+        self.assertTrue(
+            any(int(s["player_id"]) == 112 for s in plan_solv["solvency_sales"]),
+            "Bench offer MUST be emitted in solvency_sales so PRE_KICKOFF_SOLVENCY clears debt!",
+        )
+        post_solv_cash = plan_solv["starting_cash"] + sum(float(s["sale_price"]) for s in plan_solv["solvency_sales"])
+        self.assertGreaterEqual(post_solv_cash, 0.0)
+
+        # 2. FINAL_LINEUP_GUARD (`allow_routine_sales=False`, `allow_solvency_sales=False`): keeps full squad for XI
+        plan_lu = opt.generate_daily_plan(
+            current_date="2026-12-11", my_manager_name="Dani SR", current_cash=-3_000_000.0,
+            squad_df=sq_df, df_market_all=sq_df, market_listings_df=pd.DataFrame(),
+            xp_table=xp_df, efr_map=efr_map, active_offers_map={101: 5_000_000.0, 112: 3_500_000.0},
+            is_kickoff_day=True, days_to_kickoff=0,
+            allow_routine_sales=False, allow_solvency_sales=False,
+        )
+        self.assertEqual(len(plan_lu["all_sales"]), 0)
+        self.assertEqual(len(plan_lu["lineup"]["player_ids"]), 11)
+
+    def test_hardening_sniper_ci_hydration_late_abort_veto_budget_and_user_fail(self):
+        """Bugs #2, #5, #11, #15: CI /league hydration, late MISSED_CLOSE_WINDOW abort, /vetar at 06:57, /user HTTP fail, committed_bids."""
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from src.tools.scheduler.pre_market_close import PreMarketCloseSniper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # A) Clean CI runner without live_league_settings.json -> hydrates /league/{id} -> Premium can_view_bid_count_free=True
+            mem_a = StrategyMemoryLedger(db_path=os.path.join(tmp, "a.db"), sync_sheets=False)
+            sniper_a = PreMarketCloseSniper(mode="DRY_RUN", memory_ledger=mem_a)
+            sniper_a.rules = LeagueRulesEngine()  # default basic, league_id=0
+            fake_sess = MagicMock()
+            r_lg = MagicMock(status_code=200)
+            r_lg.json.return_value = {"data": {"id": 1643248, "name": "AZ Finance", "type": "premium", "scoreID": 5, "settings": {"marketShowBids": True}}}
+            fake_sess.get.return_value = r_lg
+            with patch("src.tools.scheduler.pre_market_close.os.path.exists", return_value=False), \
+                 patch.object(LeagueRulesEngine, "save_cache"):
+                sniper_a._hydrate_live_league_rules(fake_sess, {"Authorization": "Bearer x"}, 1643248)
+            self.assertTrue(sniper_a.rules.can_view_bid_count_free)
+            self.assertEqual(sniper_a.rules.league_type, "premium")
+
+            # B) Arriving 3 min past 07:00 (until_ts + 180) must NOT silently return NO_ARMED_BIDS -> MUST critical_abort!
+            mem_b = StrategyMemoryLedger(db_path=os.path.join(tmp, "b.db"), sync_sheets=False)
+            close_ts = 1_800_000_000
+            mem_b.stage_pre_close_bids(
+                [{"player_id": 501, "nombre": "Gorrotxategi", "until_ts": close_ts, "priority_rank": 1, "bid_0_rivals": 1_000_000, "bid_blind": 1_100_000}],
+                close_date="2026-12-10",
+            )
+            sniper_b = PreMarketCloseSniper(
+                mode="FULL_AUTO", dry_run=False, memory_ledger=mem_b,
+                clock_fn=lambda: float(close_ts + 200),  # > 120s past close!
+            )
+            with patch("src.tools.scheduler.pre_market_close.NotificationHub.dispatch_pre_close_report", return_value={"sent": True}) as m_nt:
+                res_b = sniper_b.execute(close_date="2026-12-10", notify=True)
+            self.assertTrue(res_b.get("critical_abort"), "Late arrival (>2m past 07:00) MUST trigger critical_abort, NOT NO_ARMED_BIDS!")
+            self.assertIn("MISSED_CLOSE_WINDOW", str(res_b.get("reason")))
+            m_nt.assert_called_once()
+
+            # C) /vetar cancels armed cartridge by name at 06:57 + committed_bids_eur deducted + BLOCKED_UNVERIFIED = ERROR
+            mem_c = StrategyMemoryLedger(db_path=os.path.join(tmp, "c.db"), sync_sheets=False)
+            mem_c.add_user_directive("blacklist_buy", "Jugador Vetado", source="TELEGRAM")
+            mem_c.stage_pre_close_bids(
+                [
+                    {
+                        "player_id": 601, "nombre": "Jugador Vetado", "until_ts": close_ts, "priority_rank": 1,
+                        "bid_0_rivals": 1_000_000, "bid_blind": 1_000_000,
+                        "context": {"is_kickoff_day_at_settlement": False, "safe_debt_cap": 0, "reserve_buf": 0},
+                    },
+                    {
+                        "player_id": 602, "nombre": "Jugador Carisimo", "until_ts": close_ts, "priority_rank": 2,
+                        "bid_0_rivals": 4_000_000, "bid_blind": 4_000_000,
+                        "context": {"is_kickoff_day_at_settlement": False, "safe_debt_cap": 0, "reserve_buf": 0},
+                    },
+                    {
+                        "player_id": 603, "nombre": "Jugador Bloqueado", "until_ts": close_ts, "priority_rank": 3,
+                        "bid_0_rivals": 1_000_000, "bid_blind": 1_000_000,
+                        "context": {"is_kickoff_day_at_settlement": False, "safe_debt_cap": 0, "reserve_buf": 0},
+                    },
+                ],
+                close_date="2026-12-10",
+            )
+            fake_act = MagicMock()
+            fake_act.place_bid.return_value = {"status": "BLOCKED_UNVERIFIED", "detail": "no token"}
+            sniper_c = PreMarketCloseSniper(
+                mode="FULL_AUTO", dry_run=False, memory_ledger=mem_c,
+                market_actions=fake_act,
+                until_fetcher=lambda: close_ts,
+                clock_fn=lambda: float(close_ts - 180),
+                live_fetcher=lambda: {
+                    "league_id": 1643248, "user_id": 9878097,
+                    "balance": 5_000_000.0, "available_max_bid": 5_000_000.0, "committed_bids_eur": 2_000_000,
+                    "owned_pids": {1, 2, 3}, "squad_size": 3, "own_comp_bid_pids": set(),
+                    "comp_sales_by_pid": {
+                        601: {"player_id": 601, "ask_price": 900_000, "until_ts": close_ts, "raw_bid_count": 0},
+                        602: {"player_id": 602, "ask_price": 3_900_000, "until_ts": close_ts, "raw_bid_count": 0},
+                        603: {"player_id": 603, "ask_price": 900_000, "until_ts": close_ts, "raw_bid_count": 0},
+                    },
+                    "market_close_ts": close_ts, "market_has_live_bid_signal": True, "cdn_status_by_pid": {}, "elapsed_sec": 0.5,
+                },
+            )
+            res_c = sniper_c.execute(close_date="2026-12-10", skip_sleep=True, notify=False)
+            out_by_pid = {int(o["player_id"]): o for o in res_c["outcomes"]}
+            self.assertEqual(out_by_pid[601]["status"], "CANCELLED_BY_USER", "/vetar MUST cancel cartridge by name at 06:57!")
+            self.assertEqual(out_by_pid[602]["status"], "ABORTED_BUDGET", "5M balance - 2M committed = 3M safe budget < 4M bid!")
+            self.assertEqual(out_by_pid[603]["status"], "ERROR", "BLOCKED_UNVERIFIED must be recorded as ERROR, not EXECUTED!")
+
+            # D) GET /api/v2/user HTTP 500 must raise RuntimeError (never proceed with squad_size=0)
+            sniper_d = PreMarketCloseSniper(mode="DRY_RUN", memory_ledger=mem_a)
+            mock_auth = MagicMock()
+            mock_auth.token = "tok"
+            mock_auth.player_info = MagicMock(league_id=1643248, team_id=9878097)
+            r_m_ok = MagicMock(status_code=200)
+            r_m_ok.json.return_value = {"data": {"sales": [], "status": {"balance": 5_000_000, "maximumBid": 5_000_000}}}
+            r_u_err = MagicMock(status_code=500, text="server error")
+            mock_auth.session.get.side_effect = [r_m_ok, r_u_err]
+            sniper_d.session_auth = mock_auth
+            sniper_d.rules = LeagueRulesEngine(league_id=1643248)
+            with patch("src.tools.scheduler.pre_market_close.os.path.exists", return_value=True):
+                with self.assertRaises(RuntimeError):
+                    sniper_d._fetch_ultra_light_live_snapshot()
+
+    def test_hardening_raise_clause_endpoint_and_live_owners_overlay(self):
+        """Bugs #3 & #8: raise_clause hits PUT /owners/player/{id}/clause with cumulative invested; overlay_live_status applies /owners/league/clause."""
+        from unittest.mock import MagicMock
+        from src.tools.biwenger_actions.market_actions import BiwengerMarketActions
+        from src.tools.data_extraction.fast_delta_refresh import FastDeltaRefresh
+
+        fake_sess = MagicMock()
+        r_ok = MagicMock(status_code=200, headers={"x-rate-limit-remaining": "50"})
+        r_ok.json.return_value = {"data": {"ok": True}}
+        fake_sess.request.return_value = r_ok
+        act = BiwengerMarketActions(session=fake_sess, league_id=1643248, user_id=9878097, dry_run=False)
+
+        # Cumulative amount = current_invested (1M) + increment (500k) = 1.5M
+        res = act.raise_clause(player_id=101, increment_eur=500_000, current_invested_eur=1_000_000)
+        self.assertEqual(res["status"], "OK")
+        args, kwargs = fake_sess.request.call_args
+        self.assertEqual(args[0], "PUT")
+        self.assertEqual(args[1], "https://biwenger.as.com/api/v2/owners/player/101/clause")
+        self.assertEqual(kwargs["json"], {"amount": 1_500_000})
+
+        # Non-increasing increment must be blocked before calling API
+        res_bad = act.raise_clause(player_id=101, increment_eur=0, current_invested_eur=1_000_000)
+        self.assertEqual(res_bad["status"], "BLOCKED_NON_INCREASING_CLAUSE")
+
+        # Live league owners overlay updates rival owner/clause WITHOUT wiping newly-bought (<5d) rivals omitted from /owners/league/clause
+        df_mkt = pd.DataFrame([
+            {"player_id": 10, "nombre": "Mio", "propietario_liga": "Dani SR", "precio": 5_000_000, "clausula_actual": 8_000_000, "precio_compra": 4_000_000},
+            {"player_id": 20, "nombre": "RivalShielded", "propietario_liga": "RivalOld", "precio": 6_000_000, "clausula_actual": 9_000_000, "precio_compra": 5_000_000},
+            {"player_id": 30, "nombre": "RivalNewLocked5d", "propietario_liga": "Joan GM", "precio": 3_000_000, "clausula_actual": 5_000_000, "precio_compra": 3_000_000},
+        ])
+        delta = {
+            "is_live": True,
+            "team_name": "Dani SR",
+            "live_player_status": {},
+            "owned_players_meta": {"10": {"purchase_price": 4_000_000, "acquired_date": "2026-10-01", "clause": 8_000_000, "invested": 0}},
+            "live_league_owners_complete": True,
+            "live_league_owners": {
+                "10": {"owner_id": 9878097, "owner_name": "Dani SR", "clause": 8_000_000, "purchase_price": 4_000_000, "acquired_ts": 1_700_000_000, "clause_locked": False},
+                "20": {"owner_id": 555, "owner_name": "RivalNew", "clause": 14_500_000, "purchase_price": 7_250_000, "acquired_ts": 1_796_700_000, "clause_locked": True},
+            },
+        }
+        out_df = FastDeltaRefresh.overlay_live_status_on_market_df(df_mkt, delta).set_index("player_id")
+        self.assertEqual(out_df.loc[10, "propietario_liga"], "Dani SR")
+        self.assertEqual(out_df.loc[20, "propietario_liga"], "RivalNew")
+        self.assertEqual(int(out_df.loc[20, "clausula_actual"]), 14_500_000)
+        self.assertEqual(out_df.loc[30, "propietario_liga"], "Joan GM", "Newly bought (<5d locked) rival omitted from /owners/league/clause MUST keep ownership!")
+
+    def test_hardening_friday_settlement_post_round_deferral_and_bonus_dedup(self):
+        """Bugs #6, #10, #13: Fri->Sat 06:57 settlement isn't kickoff day; POST_ROUND_SETTLEMENT defers Computer bids; /board roundFinished prevents bonus double-count."""
+        rules = LeagueRulesEngine.load()
+        opt = PortfolioOptimizer(rules=rules)
+        # J16 starts Fri Dec 11 21:00 and has Sat Dec 12 14:00; J17 starts Fri Dec 18 21:00
+        cal = pd.DataFrame([
+            {"jornada_num": 16, "part_int": 1, "fecha_hora": "2026-12-11 20:00:00", "estado_partido": "pending", "round_id": 160},
+            {"jornada_num": 16, "part_int": 1, "fecha_hora": "2026-12-12 13:00:00", "estado_partido": "pending", "round_id": 160},
+            {"jornada_num": 17, "part_int": 1, "fecha_hora": "2026-12-18 20:00:00", "estado_partido": "pending", "round_id": 170},
+        ])
+        # Staged Friday morning Dec 11 08:30 -> settles Saturday Dec 12 07:00 Madrid (= 06:00 UTC)
+        settle_sat_unix = int(pd.Timestamp("2026-12-12 06:00:00", tz="UTC").timestamp())
+        ph_fri = rules.resolve_round_phase(cal, now_ts=pd.Timestamp("2026-12-11 08:30:00"))
+        sq = pd.DataFrame([
+            {"player_id": 1, "nombre": "GK1", "posicion": "Portero", "equipo": "E1", "propietario_liga": "Dani SR", "precio": 3_000_000, "subida_24h": 0, "estado": "ok"},
+            {"player_id": 2, "nombre": "DF1", "posicion": "Defensa", "equipo": "E1", "propietario_liga": "Dani SR", "precio": 3_000_000, "subida_24h": 0, "estado": "ok"},
+            {"player_id": 3, "nombre": "MF1", "posicion": "Centrocampista", "equipo": "E1", "propietario_liga": "Dani SR", "precio": 4_000_000, "subida_24h": 0, "estado": "ok"},
+        ])
+        mkt = pd.concat([
+            sq,
+            pd.DataFrame([{"player_id": 99, "nombre": "TargetSat", "posicion": "Delantero", "equipo": "E2", "propietario_liga": "Mercado", "precio": 2_000_000, "subida_24h": 90_000, "estado": "ok"}]),
+        ], ignore_index=True)
+        listings = pd.DataFrame([{"player_id": 99, "jugador": "TargetSat", "seller_name": "Mercado", "precio_mercado_dia": 2_000_000, "ask_price": 2_000_000, "until_ts": settle_sat_unix}])
+        xp_t = pd.DataFrame([
+            {"player_id": 1, "nombre": "GK1", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 4.0, "xp_healthy": 4.0, "xp_GK": 4.0, "p_start": 0.9, "is_available": True},
+            {"player_id": 2, "nombre": "DF1", "best_line": "DF", "natural_pos": "DF", "valid_lines": "DF", "xp_best": 4.0, "xp_healthy": 4.0, "xp_DF": 4.0, "p_start": 0.9, "is_available": True},
+            {"player_id": 3, "nombre": "MF1", "best_line": "MF", "natural_pos": "MF", "valid_lines": "MF", "xp_best": 4.0, "xp_healthy": 4.0, "xp_MF": 4.0, "p_start": 0.9, "is_available": True},
+            {"player_id": 99, "nombre": "TargetSat", "best_line": "FW", "natural_pos": "FW", "valid_lines": "FW", "xp_best": 6.5, "xp_healthy": 6.5, "xp_FW": 6.5, "p_start": 0.9, "is_available": True},
+        ])
+        plan = opt.generate_daily_plan(
+            current_date="2026-12-11", my_manager_name="Dani SR", current_cash=4_000_000.0,
+            squad_df=sq, df_market_all=mkt, market_listings_df=listings, xp_table=xp_t,
+            efr_map={1: 0, 2: 0, 3: 0, 99: 220_000}, phase_ctx=ph_fri, df_calendar=cal,
+            compute_pre_close_ladders=True, pending_round_bonus_eur=1_500_000.0,
+            pending_bonus_expected_payout_ts="2026-12-15 17:00:00",
+        )
+        sctx = plan["settlement_context"]
+        self.assertFalse(sctx["is_kickoff_day_at_settlement"], "Sat 07:00 settles AFTER Fri 21:00 J16 kickoff -> must NOT be kickoff day!")
+        self.assertEqual(sctx["days_settlement_to_kickoff"], 6)
+        self.assertGreater(sctx["safe_debt_cap"], 0)
+        self.assertEqual(sctx["pending_round_bonus_eur"], 1_500_000)
+
+    def test_hardening_dispatcher_dry_run_failed_aprobar_split_j23_and_redundant_post_round(self):
+        """Bugs #6, #12, #14: DRY_RUN doesn't write Eventos_Jornada; failed APROBAR -> FAILED_EXECUTION; split J23 keyed by date; redundant POST_ROUND skipped."""
+        import tempfile, sqlite3
+        from unittest.mock import MagicMock, patch
+        from src.tools.scheduler.dynamic_dispatcher import DynamicRoundDispatcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dbp = os.path.join(tmp, "disp.db")
+            mem = StrategyMemoryLedger(db_path=dbp, sync_sheets=False)
+            # Split J23 vs normal J16 event keys
+            cal_split = pd.DataFrame([
+                {"jornada_num": 16, "fecha_hora": "2026-12-11 21:00:00"},
+                {"jornada_num": 16, "fecha_hora": "2026-12-14 21:00:00"},
+                {"jornada_num": 23, "fecha_hora": "2026-12-02 21:00:00"},
+                {"jornada_num": 23, "fecha_hora": "2027-02-06 21:00:00"},
+            ])
+            self.assertEqual(
+                DynamicRoundDispatcher._build_round_event_key(cal_split, 16, "PRE_CLAUSE_LOCK", pd.Timestamp("2026-12-11 21:00:00")),
+                "J16_PRE_CLAUSE_LOCK",
+            )
+            self.assertEqual(
+                DynamicRoundDispatcher._build_round_event_key(cal_split, 23, "PRE_CLAUSE_LOCK", pd.Timestamp("2026-12-02 21:00:00")),
+                "J23_20261202_PRE_CLAUSE_LOCK",
+            )
+            self.assertEqual(
+                DynamicRoundDispatcher._build_round_event_key(cal_split, 23, "PRE_CLAUSE_LOCK", pd.Timestamp("2027-02-06 21:00:00")),
+                "J23_20270206_PRE_CLAUSE_LOCK",
+            )
+
+            # Failed Sheets APROBAR breaks retry loop -> FAILED_EXECUTION + ❌ subject
+            did = mem.queue_pending_decision(
+                action_type="CLAUSE_SNIPE", player_id=777, nombre="FailTarget",
+                amount_eur=5_000_000, market_price_eur=3_000_000, counterparty="RivalX",
+            )
+            mem.resolve_pending_decision(did, "APROBAR")
+            disp = DynamicRoundDispatcher(db_path=dbp)
+            disp.memory = mem
+            with patch("src.tools.notifications.telegram_bot.TelegramDirectorBot._cmd_aprobar", return_value="❌ Error HTTP 400"), \
+                 patch("src.tools.notifications.notifier.NotificationHub.send_email") as m_em, \
+                 patch("src.tools.notifications.notifier.NotificationHub.send_telegram"):
+                res_app = disp.process_human_approvals(notify=True)
+            self.assertEqual(res_app[0]["status"], "FAILED_EXECUTION")
+            self.assertEqual(mem.get_decision_by_id(did)["status"], "FAILED_EXECUTION")
+            self.assertIn("❌", m_em.call_args.kwargs["subject"])
+
+            # Redundant POST_ROUND_SETTLEMENT skipped when MORNING_FULL ran AFTER payout
+            with sqlite3.connect(dbp) as conn:
+                conn.execute("CREATE TABLE Primas_Jornadas (Jornada TEXT, Manager TEXT, Puntos REAL, Fecha TEXT)")
+                conn.execute("INSERT INTO Primas_Jornadas VALUES ('Jornada 15', 'Dani SR', 45, '2026-12-08 17:00:00')")
+                conn.execute("CREATE TABLE Partidos_Calendario (jornada TEXT, jornada_num INT, part INT, fecha_hora TEXT, estado_partido TEXT, estado_jornada TEXT)")
+                conn.execute("INSERT INTO Partidos_Calendario VALUES ('Jornada 16', 16, 1, '2026-12-11 20:00:00', 'pending', 'pending')")
+                conn.commit()
+            mem.mark_round_event_fired("2026-12-09_MORNING_FULL", 16, "MORNING_FULL", "OK", "Done")
+            # Override executed_at to 2026-12-09 08:15 (strictly after 2026-12-08 17:00 payout)
+            with sqlite3.connect(dbp) as conn:
+                conn.execute("UPDATE Eventos_Jornada SET executed_at='2026-12-09 08:15:00' WHERE event_key='2026-12-09_MORNING_FULL'")
+                conn.commit()
+            res_skip = disp.check_and_dispatch(
+                now_ts=pd.Timestamp("2026-12-09 10:15:00"), mode="DRY_RUN", notify=False, drain_telegram=False,
+            )
+            self.assertFalse(res_skip["triggered"], "Redundant POST_ROUND_SETTLEMENT must be skipped after MORNING_FULL!")
+
+            # DRY_RUN force_phase must NOT write Eventos_Jornada
+            with patch.object(disp, "_ensure_full_warehouse_ready"), \
+                 patch("src.tools.strategy_engine.autopilot.AutopilotRunner") as m_ap:
+                m_ap.return_value.dry_run = True
+                m_ap.return_value.execute_cycle.return_value = {"projected_cash": 10_000_000, "plan": {"lineup": {"formation": "4-4-2"}}}
+                disp.check_and_dispatch(
+                    now_ts=pd.Timestamp("2026-12-09 20:30:00"), mode="DRY_RUN",
+                    notify=False, drain_telegram=False, force_phase="PRE_CLAUSE_LOCK",
+                )
+            self.assertFalse(mem.has_round_event_fired("J16_PRE_CLAUSE_LOCK"), "DRY_RUN must NEVER mark Eventos_Jornada fired!")
+
+    def test_hardening_telegram_bot_safety_and_llm_supervisor_ttl_reset(self):
+        """Bugs #7 & #15: Telegram ignores casual rival mentions & respects DRY_RUN; DEFENSIVE_SHIELD guarded; LLMSupervisor TTL + resolved shock reset."""
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from src.tools.notifications.telegram_bot import TelegramDirectorBot
+        from src.tools.strategy_engine.llm_supervisor import LLMStrategicSupervisor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = TelegramDirectorBot(token="dummy", allowed_chat_id="123")
+            with patch.object(bot, "_handle_squad_shock_recovery") as m_shock, \
+                 patch.object(bot, "_handle_natural_conversation", return_value="Respuesta natural"):
+                out_casual = bot.handle_message_text("Ojo que han clausulado a Mbappé hoy")
+            m_shock.assert_not_called()
+            self.assertEqual(out_casual, "Respuesta natural")
+
+            # DEFENSIVE_SHIELD in /aprobar checks clauses_open & passes current_invested_eur
+            mem_s = StrategyMemoryLedger(db_path=os.path.join(tmp, "s.db"), sync_sheets=False)
+            did_sh = mem_s.queue_pending_decision(
+                action_type="DEFENSIVE_SHIELD", player_id=202, nombre="Pedri",
+                amount_eur=500_000, market_price_eur=14_000_000,
+            )
+            bot.memory = mem_s
+            bot.delta_refresher = MagicMock()
+            bot.delta_refresher.session_auth = MagicMock(session=MagicMock())
+            bot.delta_refresher.fetch.return_value = {
+                "is_live": True, "league_id": 1643248, "team_id": 9878097, "balance": 2_000_000.0,
+                "owned_players_meta": {"202": {"invested": 1_000_000}},
+            }
+            closed_phase = MagicMock(clauses_open=False, phase_name="CLAUSES_FROZEN_PRE_KICKOFF", must_be_solvent_now=False)
+            with patch.object(bot, "_resolve_live_phase", return_value=closed_phase), \
+                 patch.dict(os.environ, {"DRY_RUN": "false", "AUTOPILOT_MODE": "SEMI_AUTO"}):
+                msg_closed = bot._cmd_aprobar(did_sh)
+            self.assertIn("cerrada", msg_closed.lower())
+            self.assertEqual(mem_s.get_decision_by_id(did_sh)["status"], "EXPIRED")
+
+            # LLMStrategicSupervisor resets overrides when injury shock resolves or >48h fallback TTL expires
+            mem_sup = StrategyMemoryLedger(db_path=os.path.join(tmp, "sup.db"), sync_sheets=False)
+            LLMStrategicSupervisor.save_persisted_state(
+                {
+                    "last_review_date": "2026-12-01",
+                    "last_trigger": "KEY_INJURY_SHOCK(1)",
+                    "last_rounds_settled": 15,
+                    "last_injured_core_ids": [999],
+                    "overrides": {"posture_override": "ASYMMETRIC_CHASER", "bid_aggression_delta": 0.12},
+                },
+                memory_ledger=mem_sup,
+            )
+            sup_offline = LLMStrategicSupervisor(llm_client=None)
+            res_resolved = sup_offline.evaluate_or_reuse(
+                current_date="2026-12-02",
+                standings_snapshot={"rounds_settled": 15},
+                posture_modifiers={"posture": "TACTICAL_PRESS"},
+                scarcity_summary={"free_ge_5m": 8},
+                squad_injuries_core=[],  # Injury 999 recovered!
+                memory_ledger=mem_sup,
+            )
+            self.assertEqual(res_resolved["overrides"]["posture_override"], "AUTO")
+            self.assertEqual(res_resolved["overrides"]["bid_aggression_delta"], 0.0)
+            self.assertIn("RESET", res_resolved["trigger"])
+
+            # >48h TTL expiration during LLM outage resets stale overrides
+            LLMStrategicSupervisor.save_persisted_state(
+                {
+                    "last_review_date": "2026-12-01",
+                    "last_trigger": "POST_ROUND_SETTLEMENT",
+                    "last_rounds_settled": 15,
+                    "last_injured_core_ids": [],
+                    "overrides": {"posture_override": "PROTECT_LEAD", "overbid_cap_delta": -0.08},
+                },
+                memory_ledger=mem_sup,
+            )
+            res_ttl = sup_offline.evaluate_or_reuse(
+                current_date="2026-12-06",  # 5 days later (> 2d TTL), triggers PERIODIC_5D_REVIEW with llm_client=None
+                standings_snapshot={"rounds_settled": 15},
+                posture_modifiers={"posture": "TACTICAL_PRESS"},
+                scarcity_summary={"free_ge_5m": 8},
+                squad_injuries_core=[],
+                memory_ledger=mem_sup,
+            )
+            self.assertEqual(res_ttl["overrides"]["posture_override"], "AUTO")
+            self.assertEqual(res_ttl["overrides"]["overbid_cap_delta"], 0.0)
 
 
 if __name__ == "__main__":

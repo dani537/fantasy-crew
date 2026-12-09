@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: fantasy-champion-biwenger
+  group: fantasy-champion-telegram-responder
   cancel-in-progress: false
 
 permissions:
@@ -35,6 +35,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID || vars.GOOGLE_SHEET_ID || '1V3lDapPrpGgLGVl-rvNi3Ishy70dAo22UEn24toa4kk' }}
+          GOOGLE_SHEET_ID_MARKET: ${{ secrets.GOOGLE_SHEET_ID_MARKET || secrets.GOOGLE_SHEET_ID || '1V3lDapPrpGgLGVl-rvNi3Ishy70dAo22UEn24toa4kk' }}
           BIWENGER_TOKEN: ${{ secrets.BIWENGER_TOKEN }}
           BIWENGER_USERNAME: ${{ secrets.BIWENGER_USERNAME }}
           BIWENGER_PASSWORD: ${{ secrets.BIWENGER_PASSWORD }}
@@ -45,11 +46,20 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           LLM_PROVIDER: ${{ vars.LLM_PROVIDER || secrets.LLM_PROVIDER }}
           LLM_MODEL: ${{ vars.LLM_MODEL || secrets.LLM_MODEL }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || secrets.LLM_BASE_URL }}
           GEMINI_MODEL_DAILY: ${{ vars.GEMINI_MODEL_DAILY || 'gemini-4-hydrogen' }}
           ACTIVE_ARCHETYPE: ${{ vars.ACTIVE_ARCHETYPE || 'HYBRID_RANK_PREDATOR' }}
+          SCORE_TYPE: ${{ vars.SCORE_TYPE || secrets.SCORE_TYPE || '5' }}
+          LANGUAGE: ${{ vars.LANGUAGE || 'es' }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS || secrets.GMAIL_ADRESS || vars.GMAIL_ADDRESS || vars.GMAIL_ADRESS }}
+          GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
+          NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO || vars.NOTIFY_EMAIL_TO || vars.GMAIL_ADDRESS || secrets.GMAIL_ADDRESS || vars.GMAIL_ADRESS || secrets.GMAIL_ADRESS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID || vars.TELEGRAM_ALLOWED_CHAT_ID }}
           AUTOPILOT_MODE: ${{ vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
+          DEFER_COMPUTER_BIDS_TO_PRE_CLOSE: ${{ vars.DEFER_COMPUTER_BIDS_TO_PRE_CLOSE || 'false' }}
+          LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'auto' }}
+          PRE_CLOSE_BACKUP_SLOTS: ${{ vars.PRE_CLOSE_BACKUP_SLOTS || '2' }}
           DIRECT_CHAT_ID: ${{ github.event.client_payload.chat_id }}
           DIRECT_TEXT: ${{ github.event.client_payload.text }}
         run: |

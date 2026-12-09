@@ -458,8 +458,13 @@ class _StrategySettingsMeta(type):
 
     @property
     def LIVE_BID_COUNT_ENABLED(cls) -> bool:
-        """Enable live rival bid-count ladder selection (0 / 1 / 2+ rivals) once API field is verified."""
-        return _get_config_var("LIVE_BID_COUNT_ENABLED", "false").lower() in ("1", "true", "yes")
+        """
+        Enable live rival bid-count ladder selection (0 / 1 / 2+ rivals) via `POST /api/v2/market/bids`.
+        Default is `'auto'` (enabled when league is Premium/Ultra with `marketShowBids=True`, safely
+        falling back to `BLIND` otherwise so 0 credits are ever spent). Set `'false'` to force `BLIND`.
+        """
+        raw = _get_config_var("LIVE_BID_COUNT_ENABLED", "auto").strip().lower()
+        return raw in ("1", "true", "yes", "auto")
 
     @property
     def PRE_CLOSE_LEAD_SECONDS(cls) -> int:

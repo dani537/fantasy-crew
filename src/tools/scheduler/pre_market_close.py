@@ -30,6 +30,7 @@ import traceback
 from zoneinfo import ZoneInfo
 from typing import Dict, List, Any, Optional, Callable, Set
 
+import pandas as pd
 import requests
 
 from src.config import (
@@ -43,7 +44,7 @@ from src.tools.data_extraction.auth import BiwengerAuth
 from src.tools.data_extraction.daily_market_tracker import get_headers as get_cdn_headers
 from src.tools.data_extraction.fast_delta_refresh import FastDeltaRefresh, API_BASE
 from src.tools.data_extraction.warehouse import WAREHOUSE_DB_PATH
-from src.tools.strategy_engine.league_rules import LeagueRulesEngine
+from src.tools.strategy_engine.league_rules import LeagueRulesEngine, SETTINGS_CACHE_PATH
 from src.tools.strategy_engine.strategy_memory import (
     StrategyMemoryLedger,
     _now_local,
@@ -54,7 +55,7 @@ from src.tools.notifications.notifier import NotificationHub
 
 
 MIN_SECONDS_BEFORE_CLOSE = 30
-MAX_SECONDS_PRE_CLOSE_WINDOW = 4500
+MAX_SECONDS_PRE_CLOSE_WINDOW = 3900
 PRE_CLOSE_LATEST_PATH = "./data/autopilot/pre_close_latest.json"
 FIT_CDN_STATUSES = frozenset({"ok", "fit", "available", "warned", ""})
 
@@ -159,12 +160,82 @@ class PreMarketCloseSniper:
         ]
         return min(comp_untils) if comp_untils else 0
 
-    def _fetch_ultra_light_live_snapshot(self) -> Dict[str, Any]:
+    def _fetch_live_bid_count_for_sale(
+        self,
+        session: requests.Session,
+        hdrs: Dict[str, str],
+        player_id: int,
+        seller_user_id: Optional[int] = None,
+    ) -> Optional[int]:
         """
-        Executes 2 authenticated API calls + 1 public CDN call (~1.0-1.6s total) right before firing:
-          1. GET /api/v2/market -> live Computer sales, `until_ts`, `raw_bid_count`, `status.balance`, `status.maximumBid`
+        Queries Biwenger's official read-only `POST /api/v2/market/bids` endpoint
+        (verified from Biwenger web `app.js::getPlayerBids`) returning the exact integer
+        count of active bids on a market player. ONLY called when `rules.can_view_bid_count_free`
+        is True (0 credits in Premium/Ultra leagues).
+        """
+        body: Dict[str, Any] = {"player": int(player_id)}
+        if seller_user_id:
+            body["user"] = int(seller_user_id)
+        req_hdrs = dict(hdrs)
+        req_hdrs["Content-Type"] = "application/json"
+        try:
+            r = session.post(f"{API_BASE}/market/bids", headers=req_hdrs, json=body, timeout=8)
+            if r.status_code != 200:
+                return None
+            payload = r.json()
+            data = payload.get("data")
+            if isinstance(data, bool):
+                return None
+            if isinstance(data, (int, float)):
+                return max(0, int(data))
+            if isinstance(data, list):
+                return len(data)
+        except Exception as e_bid:
+            print(f"⚠️ Error consultando POST /api/v2/market/bids para pid={player_id}: {e_bid}")
+        return None
+
+    def _hydrate_live_league_rules(self, session: requests.Session, hdrs: Dict[str, str], league_id: int) -> None:
+        """
+        Hydrates live league rules (`league_type`, `market_show_bids`, `can_view_bid_count_free`)
+        via 1 lightweight `GET /api/v2/league/{id}` call when `live_league_settings.json` is missing
+        (e.g., clean GitHub Actions runner running `--memory-only --no-api`).
+        """
+        if league_id <= 0:
+            return
+        cache_missing = not os.path.exists(SETTINGS_CACHE_PATH)
+        if not cache_missing and int(getattr(self.rules, "league_id", 0) or 0) > 0:
+            return
+        try:
+            r_lg = session.get(
+                f"{API_BASE}/league/{int(league_id)}?fields=id,name,type,scoreID,settings",
+                headers=hdrs,
+                timeout=10,
+            )
+            if r_lg.status_code == 200:
+                lg_data = r_lg.json().get("data", {}) or {}
+                if lg_data:
+                    self.rules = LeagueRulesEngine.from_api_payload(lg_data)
+                    try:
+                        self.rules.save_cache(lg_data, SETTINGS_CACHE_PATH)
+                    except Exception:
+                        pass
+                    print(
+                        f"🛡️ Reglas de liga hidratadas en vivo: {self.rules.league_name} "
+                        f"(type={self.rules.league_type}, marketShowBids={self.rules.market_show_bids}, "
+                        f"can_view_bid_count_free={self.rules.can_view_bid_count_free})"
+                    )
+        except Exception as e_lg:
+            print(f"⚠️ Aviso hidratando /league/{league_id} en PRE_MARKET_CLOSE: {e_lg}")
+
+    def _fetch_ultra_light_live_snapshot(self, target_pids: Optional[Set[int]] = None) -> Dict[str, Any]:
+        """
+        Executes 2 authenticated API calls + 1 public CDN call (+ 1-time `/league` if cache missing in CI
+        + up to N<=5 read-only `POST /api/v2/market/bids` calls for armed cartridges in Premium/Ultra leagues, 0 credits)
+        right before firing (~1.2-2.0s total):
+          1. GET /api/v2/market -> live Computer sales, `until_ts`, `status.balance`, `status.maximumBid`
           2. GET /api/v2/user?fields=balance,players(id),offers -> live squad size, owned IDs, outgoing bids
-          3. GET cf.biwenger.com/.../data -> live injury/suspension status for all LaLiga players
+          3. POST /api/v2/market/bids {"player": pid} -> exact live rival bid count for armed cartridges
+          4. GET cf.biwenger.com/.../data -> live injury/suspension status for all LaLiga players
         """
         if self._live_fetcher is not None:
             return self._live_fetcher()
@@ -177,6 +248,9 @@ class PreMarketCloseSniper:
         lid, uid, score_id, hdrs = self._resolve_ids_and_headers(auth)
         now_u = int(self._clock())
 
+        # 0. Ensure official league rules (`type=premium/ultra`, `marketShowBids`) are hydrated on clean CI runners!
+        self._hydrate_live_league_rules(auth.session, hdrs, lid)
+
         # 1. /api/v2/market
         r_mkt = auth.session.get(f"{API_BASE}/market", headers=hdrs, timeout=12)
         if r_mkt.status_code != 200:
@@ -184,13 +258,15 @@ class PreMarketCloseSniper:
         m_data = r_mkt.json().get("data", {}) or {}
         m_status = m_data.get("status") if isinstance(m_data.get("status"), dict) else {}
 
-        # 2. /api/v2/user (minimal fields)
+        # 2. /api/v2/user (minimal fields — FAIL FAST if HTTP != 200, NEVER proceed with squad_size=0!)
         r_usr = auth.session.get(
             f"{API_BASE}/user?fields=balance,players(id),offers",
             headers=hdrs,
             timeout=12,
         )
-        u_data = r_usr.json().get("data", {}) if r_usr.status_code == 200 else {}
+        if r_usr.status_code != 200:
+            raise RuntimeError(f"GET /api/v2/user devolvió HTTP {r_usr.status_code}: {r_usr.text[:200]}")
+        u_data = r_usr.json().get("data", {}) or {}
 
         # 3. Public CDN for live injury/suspension guard (0 user API quota, ~0.1s)
         cdn_status_by_pid: Dict[int, str] = {}
@@ -237,6 +313,9 @@ class PreMarketCloseSniper:
         comp_sales_by_pid: Dict[int, Dict[str, Any]] = {}
         comp_untils: List[int] = []
         has_live_bid_signal = False
+        query_live_bids = bool(StrategySettings.LIVE_BID_COUNT_ENABLED and self.rules.can_view_bid_count_free)
+        armed_set = {int(p) for p in (target_pids or set()) if int(p) > 0}
+
         for sale in (m_data.get("sales") or []):
             if not isinstance(sale, dict):
                 continue
@@ -250,6 +329,11 @@ class PreMarketCloseSniper:
             if u_ts > now_u:
                 comp_untils.append(u_ts)
             raw_b = FastDeltaRefresh.extract_sale_bid_count(sale)
+            bid_count_failed = False
+            if raw_b is None and query_live_bids and (not armed_set or pid in armed_set):
+                raw_b = self._fetch_live_bid_count_for_sale(auth.session, hdrs, pid)
+                if raw_b is None:
+                    bid_count_failed = True
             if raw_b is not None:
                 has_live_bid_signal = True
             comp_sales_by_pid[pid] = {
@@ -257,6 +341,7 @@ class PreMarketCloseSniper:
                 "ask_price": int(sale.get("price") or 0),
                 "until_ts": u_ts,
                 "raw_bid_count": raw_b,
+                "bid_count_failed": bid_count_failed,
             }
 
         live_balance = float(
@@ -413,7 +498,8 @@ class PreMarketCloseSniper:
     ) -> Dict[str, Any]:
         """Runs the complete ultra-light pre-close sniper cycle."""
         now_u = int(self._clock())
-        armed_all = self.memory.get_armed_pre_close_bids(close_date=close_date, now_unix=now_u)
+        # Pass expire_past=False so arriving late past 07:00 triggers explicit MISSED_CLOSE_WINDOW critical abort + alerts!
+        armed_all = self.memory.get_armed_pre_close_bids(close_date=close_date, now_unix=now_u, expire_past=False)
         if not armed_all:
             print("💤 Recámara vacía: 0 pujas ARMED pendientes. Salida limpia con 0 llamadas API.")
             return {
@@ -509,7 +595,8 @@ class PreMarketCloseSniper:
             )
 
         # Live ultra-light check right at T - lead_seconds (~06:57:00)
-        snap = self._fetch_ultra_light_live_snapshot()
+        armed_target_pids = {int(c.get("player_id") or 0) for c in cartridges if int(c.get("player_id") or 0) > 0}
+        snap = self._fetch_ultra_light_live_snapshot(target_pids=armed_target_pids)
         live_close_ts = int(snap.get("market_close_ts") or until_ts or 0)
         if staged_min_until > 0 and live_close_ts > staged_min_until + 3600 and not force:
             live_close_ts = staged_min_until
@@ -524,7 +611,14 @@ class PreMarketCloseSniper:
                 notify=notify,
             )
 
-        directives = self.memory.resolve_active_directives()
+        cartridges_catalog = pd.DataFrame(
+            [
+                {"player_id": int(c.get("player_id") or 0), "nombre": str(c.get("nombre") or "")}
+                for c in cartridges
+                if int(c.get("player_id") or 0) > 0
+            ]
+        )
+        directives = self.memory.resolve_active_directives(catalog_df=cartridges_catalog if not cartridges_catalog.empty else None)
         blacklisted_ids: Set[int] = set(directives.get("blacklist_buy_ids") or set())
 
         ctx0 = cartridges[0].get("context") if isinstance(cartridges[0].get("context"), dict) else {}
@@ -534,8 +628,25 @@ class PreMarketCloseSniper:
         max_bids_allowed = int(ctx0.get("max_bids_allowed", 5) or 5)
         team_max_size = int(ctx0.get("team_max_size", self.rules.team_max_size) or self.rules.team_max_size)
 
+        # Conservative pending round bonus: ONLY count if NOT kickoff day and expected payout is still strictly in the future
+        eff_settle_pending_bonus = 0.0
+        raw_settle_pb = max(0.0, float(ctx0.get("pending_round_bonus_eur") or 0.0))
+        if not is_ko_at_settle and raw_settle_pb > 0:
+            pb_payout_s = str(ctx0.get("pending_bonus_expected_payout_ts") or "").strip()
+            if pb_payout_s:
+                try:
+                    pb_dt = pd.Timestamp(pb_payout_s)
+                    now_mad = pd.Timestamp(self._clock(), unit="s", tz="UTC").tz_convert("Europe/Madrid").tz_localize(None)
+                    if now_mad < pb_dt:
+                        eff_settle_pending_bonus = raw_settle_pb
+                except Exception:
+                    eff_settle_pending_bonus = 0.0
+            else:
+                eff_settle_pending_bonus = raw_settle_pb
+
         live_balance = float(snap.get("balance") or 0.0)
         live_max_bid = float(snap.get("available_max_bid") or 0.0)
+        live_committed = max(0.0, float(snap.get("committed_bids_eur") or 0.0))
         owned_pids: Set[int] = set(snap.get("owned_pids") or set())
         squad_size = int(snap.get("squad_size") or len(owned_pids))
         own_comp_bid_pids: Set[int] = set(snap.get("own_comp_bid_pids") or set())
@@ -543,12 +654,16 @@ class PreMarketCloseSniper:
         cdn_status: Dict[int, str] = dict(snap.get("cdn_status_by_pid") or {})
 
         if is_ko_at_settle:
-            remaining_safe_budget = max(0.0, live_balance - reserve_buf)
+            remaining_safe_budget = max(0.0, live_balance - live_committed - reserve_buf)
         else:
-            remaining_safe_budget = max(0.0, min(live_max_bid, live_balance + safe_debt_cap - reserve_buf))
+            remaining_safe_budget = max(
+                0.0,
+                min(live_max_bid, live_balance - live_committed + eff_settle_pending_bonus + safe_debt_cap - reserve_buf),
+            )
         remaining_api_max_bid = max(0.0, live_max_bid)
         remaining_slots = max(0, team_max_size - squad_size)
         live_bid_enabled = bool(StrategySettings.LIVE_BID_COUNT_ENABLED)
+        live_rivals_signal_active = bool(snap.get("market_has_live_bid_signal", False))
 
         market_actions = self._build_market_actions(
             league_id=int(snap.get("league_id") or 0),
@@ -613,9 +728,15 @@ class PreMarketCloseSniper:
                 _record("ABORTED_INJURED", "", 0, f"Estado físico en CDN: {live_st}")
                 continue
 
-            # Select conditional bid rung
-            if live_bid_enabled:
-                raw_b = sale_info.get("raw_bid_count")
+            # Select conditional bid rung (uses live count when observed or sparse-key signaled, else clean BLIND fallback)
+            raw_b = sale_info.get("raw_bid_count")
+            has_mkt_signal = bool(snap.get("market_has_live_bid_signal", False))
+            use_live_rung = (
+                live_bid_enabled
+                and not bool(sale_info.get("bid_count_failed", False))
+                and (raw_b is not None or has_mkt_signal)
+            )
+            if use_live_rung:
                 rivals_cnt = max(0, int(raw_b or 0) - (1 if pid in own_comp_bid_pids else 0))
                 if rivals_cnt == 0:
                     target_amt = bid_0
@@ -665,8 +786,8 @@ class PreMarketCloseSniper:
             # Execute bid!
             try:
                 res = market_actions.place_bid(player_id=pid, amount=target_amt, seller_user_id=None)
-                res_st = str((res or {}).get("status") or "OK") if isinstance(res, dict) else "OK"
-                if res_st in ("ERROR",) or res_st.startswith("HTTP_"):
+                res_st = str((res or {}).get("status") or "OK").strip().upper() if isinstance(res, dict) else "OK"
+                if res_st not in ("OK", "EXECUTED", "EXECUTED_LIVE", "DRY_RUN", "DRY_RUN_SIMULATED"):
                     _record("ERROR", riv_lbl, 0, f"{res_st}: {str((res or {}).get('detail', ''))[:160]}")
                     continue
 
@@ -705,7 +826,7 @@ class PreMarketCloseSniper:
                     "estado": "OK",
                     "detalle": (
                         f"Cierre={target_close_date} | Evaluadas={len(cartridges)} | Pujadas={bids_placed} | "
-                        f"MaxBidVivo={int(live_max_bid):,}€ | LiveRivals={'ON' if live_bid_enabled else 'BLIND'}"
+                        f"MaxBidVivo={int(live_max_bid):,}€ | LiveRivals={'LIVE' if live_rivals_signal_active else 'BLIND'}"
                     ),
                     "version_codigo": ver_str,
                 }
@@ -730,7 +851,7 @@ class PreMarketCloseSniper:
                 jornada_num=0,
                 trigger_type="PRE_MARKET_CLOSE",
                 status="OK",
-                summary=f"Modo={self.mode} | Pujadas={bids_placed}/{len(cartridges)} | LiveRivals={'ON' if live_bid_enabled else 'BLIND'}",
+                summary=f"Modo={self.mode} | Pujadas={bids_placed}/{len(cartridges)} | LiveRivals={'LIVE' if live_rivals_signal_active else 'BLIND'}",
             )
 
         summary = {
@@ -773,7 +894,7 @@ def main() -> None:
 
     if args.check_done:
         mem = StrategyMemoryLedger(db_path=WAREHOUSE_DB_PATH, sync_sheets=False)
-        armed = mem.get_armed_pre_close_bids(close_date=args.close_date, now_unix=int(time.time()))
+        armed = mem.get_armed_pre_close_bids(close_date=args.close_date, now_unix=int(time.time()), expire_past=False)
         if not armed:
             print("NO_ARMED_BIDS")
             return
@@ -799,7 +920,7 @@ def main() -> None:
             print(
                 f"🎯 Sniper PRE_MARKET_CLOSE completado ({res['close_date']}): "
                 f"{res['bids_placed']}/{res['cartridges_evaluated']} pujas colocadas "
-                f"[LiveRivals={'ON' if res['live_bid_count_enabled'] else 'BLIND'}, "
+                f"[LiveRivals={'LIVE' if res.get('market_has_live_bid_signal') else 'BLIND'}, "
                 f"DryRun={res['dry_run']}, Fetch={res['fetch_elapsed_sec']}s]"
             )
             for o in res.get("outcomes") or []:

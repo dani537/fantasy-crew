@@ -96,7 +96,9 @@ class LeagueRulesEngine:
     """
     league_id: int = 0
     league_name: str = "Liga Biwenger"
+    league_type: str = "basic"                # "basic" | "premium" | "ultra"
     score_id: int = 5
+    market_show_bids: bool = False            # True when league enables "Ver nº de pujas"
     credit_limit_ratio: float = 0.25
     credit_fixed_eur: float = 0.0
     clause_enabled: bool = True
@@ -136,7 +138,9 @@ class LeagueRulesEngine:
 
         lid = int(league_data.get("id") or ident.get("league_id") or 0)
         lname = str(league_data.get("name") or ident.get("league_name") or "Liga Biwenger")
+        ltype = str(league_data.get("type") or "basic").strip().lower()
         score_id = int(league_data.get("scoreID") or ident.get("score_id") or 5)
+        market_show_bids = bool(settings.get("marketShowBids", False))
 
         # Parse credit limit (`maximumBid`)
         max_bid_setting = settings.get("maximumBid", "quarterTeam")
@@ -204,7 +208,9 @@ class LeagueRulesEngine:
         engine = cls(
             league_id=lid,
             league_name=lname,
+            league_type=ltype,
             score_id=score_id,
+            market_show_bids=market_show_bids,
             credit_limit_ratio=cred_ratio,
             credit_fixed_eur=cred_fixed,
             clause_enabled=clause_enabled,
@@ -240,6 +246,15 @@ class LeagueRulesEngine:
         if apply_env_overrides:
             engine._apply_env_overrides()
         return engine
+
+    @property
+    def can_view_bid_count_free(self) -> bool:
+        """
+        True ONLY when the league enables `marketShowBids` AND is `premium` or `ultra`,
+        where Biwenger's `getCost("viewBidCount") === 0` (0 credits consumed).
+        Guards strictly against ever spending user credits in a `basic` league.
+        """
+        return bool(self.market_show_bids and str(self.league_type or "").lower() in ("premium", "ultra"))
 
     def _apply_env_overrides(self) -> None:
         """Applies optional user `.env` overrides so any player can customize rules effortlessly."""
@@ -690,11 +705,13 @@ class LeagueRulesEngine:
         )
 
         # Tactical intraday windows (only active on real confirmed schedules, not `00:01` placeholders)
+        # Surgical PRE_CLAUSE_LOCK window: final 45 min before 48h freeze so dynamic_dispatcher sleeps cleanly
+        # to T_clause_lock - 120s instead of firing 2h+ early and giving rivals time to retaliate!
         in_pre_clause = (
             bool(self.clause_enabled)
             and (active_jn is None)
             and (not is_placeholder)
-            and (0.15 <= hrs_to_cl <= 2.25)
+            and (0.05 <= hrs_to_cl <= 0.75)
         )
         in_pre_solvency = (not is_placeholder) and (1.35 < hrs_to_ko <= 3.25)
         in_final_lineup = (not is_placeholder) and (0.10 <= hrs_to_ko <= 1.35)

@@ -138,7 +138,6 @@ def refresh_live_biwenger_metadata() -> Dict[str, Any]:
         "X-League": str(lid),
         "X-User": str(uid),
         "X-Lang": "es",
-        "X-Version": "640",
         "Accept": "application/json",
     }
 

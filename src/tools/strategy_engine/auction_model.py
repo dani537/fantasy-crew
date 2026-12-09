@@ -21,6 +21,22 @@ import numpy as np
 import pandas as pd
 
 
+def _weighted_quantile(values: np.ndarray, q: float, weights: np.ndarray) -> float:
+    """Computes weighted quantile in [0, 1] using linear interpolation over cumulative weights."""
+    v = np.asarray(values, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if len(v) == 0:
+        return 0.0
+    if len(v) == 1 or np.sum(w) <= 0:
+        return float(np.quantile(v, q))
+    order = np.argsort(v)
+    v_s = v[order]
+    w_s = np.maximum(0.0, w[order])
+    cdf = np.cumsum(w_s)
+    cdf = (cdf - 0.5 * w_s) / max(1e-12, float(cdf[-1]))
+    return float(np.interp(float(q), cdf, v_s))
+
+
 class AuctionBidModel:
     """Causal auction competition & optimal bid shading estimator."""
 
@@ -70,8 +86,13 @@ class AuctionBidModel:
         self,
         df_bids_past: Optional[pd.DataFrame],
         df_managers_today: Optional[pd.DataFrame] = None,
+        recency_halflife_days: float = 25.0,
     ) -> None:
-        """Fits empirical winning overbid quantiles strictly on past auctions."""
+        """
+        Fits empirical winning overbid quantiles strictly on past auctions with exponential
+        recency decay (`halflife = 25 days`) so competition quantiles adapt rapidly to
+        mid-season scarcity regimes instead of staying anchored to August auctions.
+        """
         if df_bids_past is None or df_bids_past.empty:
             return
 
@@ -83,8 +104,23 @@ class AuctionBidModel:
         wins["precio_mercado_dia"] = pd.to_numeric(wins["precio_mercado_dia"], errors="coerce").fillna(0.0)
         wins["sobrepuja_pct"] = pd.to_numeric(wins["sobrepuja_pct"], errors="coerce").fillna(0.0) / 100.0
         wins["num_pujadores_subasta"] = pd.to_numeric(wins["num_pujadores_subasta"], errors="coerce").fillna(1.0)
-        wins = wins[wins["precio_mercado_dia"] > 0]
+        wins = wins[wins["precio_mercado_dia"] > 0].copy()
+        if wins.empty:
+            return
         self.n_fitted_auctions = len(wins)
+
+        # Compute exponential recency weights from auction date (fallback uniform if date absent)
+        hl = max(5.0, float(recency_halflife_days))
+        if "fecha" in wins.columns:
+            dt_s = pd.to_datetime(wins["fecha"], errors="coerce")
+            if dt_s.notna().any():
+                max_dt = dt_s.max()
+                days_ago = (max_dt - dt_s).dt.days.fillna(hl).clip(lower=0.0).to_numpy(dtype=float)
+                wins["_rec_w"] = np.power(0.5, days_ago / hl)
+            else:
+                wins["_rec_w"] = 1.0
+        else:
+            wins["_rec_w"] = 1.0
 
         for tier_name, (lo, hi) in [("micro", (0, 2_000_000)), ("mid", (2_000_000, 7_000_000)), ("star", (7_000_000, 1e12))]:
             sub = wins[(wins["precio_mercado_dia"] >= lo) & (wins["precio_mercado_dia"] < hi)]
@@ -92,36 +128,42 @@ class AuctionBidModel:
                 continue
             contested_mask = sub["num_pujadores_subasta"] >= 2
             uncontested_mask = ~contested_mask
+            sub_w = sub["_rec_w"].to_numpy(dtype=float)
+            w_cont_rate = float(np.average(contested_mask.astype(float).to_numpy(), weights=sub_w)) if np.sum(sub_w) > 0 else float(contested_mask.mean())
 
             for mom_tag, mask_sub in [("low_mom", uncontested_mask), ("high_mom", contested_mask)]:
                 key = f"{tier_name}_{mom_tag}"
                 grp = sub[mask_sub] if mask_sub.sum() >= 4 else sub
-                overbids = np.clip(grp["sobrepuja_pct"].values, -0.05, 0.35)
+                overbids = np.clip(grp["sobrepuja_pct"].to_numpy(dtype=float), -0.05, 0.50)
+                w_grp = grp["_rec_w"].to_numpy(dtype=float)
+                eff_n = float(np.sum(w_grp))
                 prior = self.tier_quantiles[key]
-                w_emp = min(0.75, len(grp) / 30.0)
-                p_cont = float(contested_mask.mean()) if mom_tag == "high_mom" else float(contested_mask.mean() * 0.5)
+                w_emp = min(0.80, eff_n / 18.0)
+                p_cont = w_cont_rate if mom_tag == "high_mom" else (w_cont_rate * 0.5)
                 self.tier_quantiles[key] = {
                     "p_contested": round(w_emp * p_cont + (1 - w_emp) * prior["p_contested"], 4),
-                    "q50": round(w_emp * float(np.quantile(overbids, 0.50)) + (1 - w_emp) * prior["q50"], 4),
-                    "q75": round(w_emp * float(np.quantile(overbids, 0.75)) + (1 - w_emp) * prior["q75"], 4),
-                    "q90": round(w_emp * float(np.quantile(overbids, 0.88)) + (1 - w_emp) * prior["q90"], 4),
+                    "q50": round(w_emp * _weighted_quantile(overbids, 0.50, w_grp) + (1 - w_emp) * prior["q50"], 4),
+                    "q75": round(w_emp * _weighted_quantile(overbids, 0.75, w_grp) + (1 - w_emp) * prior["q75"], 4),
+                    "q90": round(w_emp * _weighted_quantile(overbids, 0.88, w_grp) + (1 - w_emp) * prior["q90"], 4),
                 }
 
-            for comp_tag, comp_mask in [
-                ("0_rivals", sub["num_pujadores_subasta"] <= 1),
-                ("1_rival", sub["num_pujadores_subasta"] == 2),
-                ("2plus_rivals", sub["num_pujadores_subasta"] >= 3),
+            for comp_tag, comp_mask, clip_hi in [
+                ("0_rivals", sub["num_pujadores_subasta"] <= 1, 0.08),
+                ("1_rival", sub["num_pujadores_subasta"] == 2, 0.42),
+                ("2plus_rivals", sub["num_pujadores_subasta"] >= 3, 0.55),
             ]:
                 grp_c = sub[comp_mask]
                 if len(grp_c) < 4:
                     continue
-                ov_c = np.clip(grp_c["sobrepuja_pct"].values, -0.02, 0.38)
+                ov_c = np.clip(grp_c["sobrepuja_pct"].to_numpy(dtype=float), -0.02, clip_hi)
+                w_gc = grp_c["_rec_w"].to_numpy(dtype=float)
+                eff_nc = float(np.sum(w_gc))
                 pr_c = self.competition_quantiles[tier_name][comp_tag]
-                w_c = min(0.75, len(grp_c) / 25.0)
+                w_c = min(0.82, eff_nc / 16.0)
                 self.competition_quantiles[tier_name][comp_tag] = {
-                    "q50": round(w_c * float(np.quantile(ov_c, 0.50)) + (1 - w_c) * pr_c["q50"], 4),
-                    "q75": round(w_c * float(np.quantile(ov_c, 0.75)) + (1 - w_c) * pr_c["q75"], 4),
-                    "q90": round(w_c * float(np.quantile(ov_c, 0.88)) + (1 - w_c) * pr_c["q90"], 4),
+                    "q50": round(w_c * _weighted_quantile(ov_c, 0.50, w_gc) + (1 - w_c) * pr_c["q50"], 4),
+                    "q75": round(w_c * _weighted_quantile(ov_c, 0.75, w_gc) + (1 - w_c) * pr_c["q75"], 4),
+                    "q90": round(w_c * _weighted_quantile(ov_c, 0.88, w_gc) + (1 - w_c) * pr_c["q90"], 4),
                 }
 
         if df_managers_today is not None and not df_managers_today.empty and "max_puja_disponible" in df_managers_today.columns:
@@ -326,10 +368,17 @@ class AuctionBidModel:
                     "win_prob_est": round(win_p, 3),
                 }
 
-            spec_premium = min(
-                vm * 0.015 * liq_ratio * float(spec_bid_aggression),
-                max(10_000.0, float(efr_72h) * 0.22 * float(spec_bid_aggression)),
-            )
+            if float(subida_24h) >= 120_000.0 or float(efr_72h) >= 250_000.0:
+                # High-velocity appreciation rockets (e.g. +210k/d): scale speculative ceiling with EFR instead of capping at 1.5% VM
+                spec_premium = min(
+                    max(vm * 0.015, float(efr_72h) * 0.45) * liq_ratio * float(spec_bid_aggression),
+                    float(efr_72h) * 0.52 * float(spec_bid_aggression),
+                )
+            else:
+                spec_premium = min(
+                    vm * 0.015 * liq_ratio * float(spec_bid_aggression),
+                    max(10_000.0, float(efr_72h) * 0.22 * float(spec_bid_aggression)),
+                )
             if is_pre_close_snipe:
                 spec_premium *= 0.85
             bid_amt = int(round(max(ask + 5_000, vm + spec_premium) + jitter))

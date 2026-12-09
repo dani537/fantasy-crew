@@ -204,9 +204,24 @@ class TelegramDirectorBot:
             return html.escape(self.memory.add_user_directive("note", arg, source="TELEGRAM"))
 
         lower = msg.lower()
-        # Squad shock triggers: "me han fichado", "me han clausulado", "han pagado la clausula", "me han robado", "me han quitado"
-        shock_keywords = ("fichado", "clausulado", "clausulazo", "robado", "quitado", "vendido")
-        if any(k in lower for k in shock_keywords) and any(v in lower for v in ("me ", "nos ", "ei", "hey", "acaban", "ojo", "mira")):
+        # Strict first-person squad shock triggers ONLY (never trigger live Autopilot on casual chat about rivals!)
+        explicit_own_shock_phrases = (
+            "me han clausulado",
+            "nos han clausulado",
+            "me clausularon",
+            "me han fichado",
+            "nos han fichado",
+            "me han robado",
+            "nos han robado",
+            "me han quitado",
+            "nos han quitado",
+            "me han vendido",
+            "han pagado mi clausula",
+            "han pagado mi cláusula",
+            "han pagado la clausula de mi",
+            "han pagado la cláusula de mi",
+        )
+        if any(phrase in lower for phrase in explicit_own_shock_phrases):
             return self._handle_squad_shock_recovery(msg)
 
         if any(k in lower for k in ("recalcula", "recalcular", "ejecuta el entrenador", "ejecutar entrenador", "pon el once", "alinea")):
@@ -254,10 +269,99 @@ class TelegramDirectorBot:
             lines.append(f"  • <b>{nm}</b>: <code>{int(of['amount']):,} €</code> ({pct:+.1f}% vs VM) de {html.escape(str(of['from_name']))}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _ensure_warehouse_hydrated() -> bool:
+        """
+        Ensures local SQLite warehouse has market data before invoking AutopilotRunner
+        (critical on GitHub Actions runners hydrated via `--pulse-light`).
+        Returns True if warehouse has at least 1 valid market date, else False.
+        """
+        try:
+            view = StrictCausalDataView()
+            if view.all_dates:
+                return True
+        except Exception:
+            pass
+        if GoogleSheetsConfig.ENABLED:
+            try:
+                from src.tools.data_extraction.sync_local import sync_sheets_to_local
+                print("☁️ TelegramBot: hidratando almacén completo desde Google Sheets...")
+                sync_sheets_to_local(refresh_live_api=False)
+                view_after = StrictCausalDataView()
+                return bool(view_after.all_dates)
+            except Exception as e_hy:
+                print(f"⚠️ TelegramBot fallo hidratando almacén: {e_hy}")
+        return False
+
+    def _load_live_rivals_df(self, delta: Dict[str, Any], rules: LeagueRulesEngine) -> pd.DataFrame:
+        """
+        Builds a fresh rival-owned player table without crashing on missing CSVs in CI:
+        1) Tries SQLite warehouse / CSV (hydrating from Sheets if needed) + live FastDeltaRefresh overlay
+           (including 100% live rival clauses & ownership from `GET /api/v2/owners/league/clause`).
+        2) Falls back cleanly to pure live API (`live_league_owners` + `live_player_status`) if warehouse absent.
+        """
+        my_mgr = str(delta.get("team_name") or resolve_active_user_identity().get("team_name") or "").strip()
+        owned_pids = {int(k) for k in (delta.get("owned_players_meta") or {}).keys() if str(k).isdigit()}
+        today_df = pd.DataFrame()
+
+        try:
+            view = StrictCausalDataView()
+            if not view.all_dates:
+                self._ensure_warehouse_hydrated()
+                view = StrictCausalDataView()
+            if view.all_dates:
+                today_df = view.get_market_snapshot(view.all_dates[-1])
+        except Exception:
+            today_df = pd.DataFrame()
+
+        if today_df.empty and os.path.exists("data/warehouse/Historico_Continuo.csv"):
+            try:
+                df_m = pd.read_csv("data/warehouse/Historico_Continuo.csv", low_memory=False)
+                if not df_m.empty and "fecha" in df_m.columns:
+                    today_df = df_m[df_m["fecha"] == df_m["fecha"].max()].copy()
+            except Exception:
+                today_df = pd.DataFrame()
+
+        if not today_df.empty and delta:
+            today_df = FastDeltaRefresh.overlay_live_status_on_market_df(today_df, delta)
+        elif today_df.empty and delta.get("live_league_owners"):
+            # Pure live API fallback (zero CSV dependency!)
+            live_st = delta.get("live_player_status") or {}
+            rows_fb = []
+            for pid_s, own_m in (delta.get("live_league_owners") or {}).items():
+                if not str(pid_s).isdigit():
+                    continue
+                pid_i = int(pid_s)
+                ps = live_st.get(str(pid_i), {})
+                rows_fb.append({
+                    "player_id": pid_i,
+                    "nombre": ps.get("name") or f"ID {pid_i}",
+                    "equipo": ps.get("team") or "",
+                    "posicion": ps.get("position") or "MF",
+                    "propietario_liga": own_m.get("owner_name") or "",
+                    "precio": int(ps.get("price") or own_m.get("purchase_price") or 0),
+                    "subida_24h": int(ps.get("subida_24h") or 0),
+                    "clausula_actual": int(own_m.get("clause") or 0),
+                    "media_puntos": 0.0,
+                })
+            today_df = pd.DataFrame(rows_fb)
+
+        if today_df.empty or "propietario_liga" not in today_df.columns:
+            return pd.DataFrame()
+
+        rivals = today_df[
+            ~today_df["propietario_liga"].astype(str).isin(["Libre", "Mercado", my_mgr, "", "None", "nan"])
+            & today_df["propietario_liga"].notna()
+            & ~today_df["player_id"].isin(owned_pids)
+        ].copy()
+        return rivals
+
     def _cmd_once(self) -> str:
         latest = self._load_latest_plan()
         lu = (latest.get("plan") or {}).get("lineup") or {}
         if not lu.get("slots"):
+            if not self._ensure_warehouse_hydrated():
+                return "⚠️ Almacén local sin datos todavía (espera al ciclo matinal o hidrata desde Sheets)."
             from src.tools.strategy_engine.autopilot import AutopilotRunner
             latest = AutopilotRunner(mode="DRY_RUN").execute_cycle(generate_briefing=False, send_notifications=False)
             lu = (latest.get("plan") or {}).get("lineup") or {}
@@ -275,6 +379,8 @@ class TelegramDirectorBot:
     def _cmd_plan(self) -> str:
         latest = self._load_latest_plan()
         if not latest:
+            if not self._ensure_warehouse_hydrated():
+                return "⚠️ Almacén local sin datos todavía (no se puede generar el plan sin histórico)."
             from src.tools.strategy_engine.autopilot import AutopilotRunner
             latest = AutopilotRunner(mode="DRY_RUN").execute_cycle(generate_briefing=False, send_notifications=False)
         pending = self.memory.get_pending_decisions("PENDING")
@@ -407,7 +513,31 @@ class TelegramDirectorBot:
                 return f"⚠️ No pude resolver el user_id del rival propietario ({html.escape(str(target.get('counterparty')))})."
             res = actions.pay_clause(player_id=pid, amount=amt, owner_user_id=owner_uid)
         elif act_type == "DEFENSIVE_SHIELD":
-            res = actions.raise_clause(player_id=pid, increment_eur=amt)
+            if delta.get("is_live") and owned_pids and pid not in owned_pids:
+                self.memory.resolve_pending_decision(target["decision_id"], "CANCELLED")
+                return (
+                    f"ℹ️ <b>{html.escape(target['nombre'])}</b> ya no pertenece a tu plantilla. "
+                    f"He cerrado la orden de blindaje <code>{html.escape(target['decision_id'])}</code>."
+                )
+            rules_live = LeagueRulesEngine.load()
+            phase_live = self._resolve_live_phase(rules_live)
+            if not phase_live.clauses_open and not is_dry:
+                self.memory.resolve_pending_decision(target["decision_id"], "EXPIRED")
+                return (
+                    f"⚠️ <b>Ventana de cláusulas/blindajes cerrada ({html.escape(phase_live.phase_name)}).</b>\n"
+                    f"Biwenger bloquea las subidas de cláusula durante la jornada y las 48h previas al inicio."
+                )
+            bal_now = float(delta.get("balance") or 0.0)
+            if delta.get("is_live") and not is_dry and (bal_now < amt or (phase_live.must_be_solvent_now and (bal_now - amt) < 0)):
+                return (
+                    f"⚠️ <b>Saldo insuficiente para blindar a {html.escape(target['nombre'])}</b> "
+                    f"(caja <code>{int(bal_now):,} €</code> &lt; incremento <code>{amt:,} €</code>)."
+                )
+            own_meta_p = (delta.get("owned_players_meta") or {}).get(str(pid)) or {}
+            cur_inv = int(own_meta_p.get("invested") or 0)
+            if cur_inv <= 0 and isinstance(target.get("payload"), dict):
+                cur_inv = int(target["payload"].get("current_invested_eur") or 0)
+            res = actions.raise_clause(player_id=pid, increment_eur=amt, current_invested_eur=cur_inv)
         elif act_type in ("IMPORTANT_SALE", "RIVAL_COUNTER_OFFER"):
             if act_type == "IMPORTANT_SALE" and delta.get("is_live") and owned_pids and pid not in owned_pids:
                 self.memory.resolve_pending_decision(target["decision_id"], "EXECUTED_MANUAL")
@@ -439,19 +569,12 @@ class TelegramDirectorBot:
         delta = self.delta_refresher.fetch(max_cache_age_seconds=60)
         bal = float(delta.get("balance") or 0.0)
         rules = LeagueRulesEngine.load()
-        owned_pids = {int(k) for k in (delta.get("owned_players_meta") or {}).keys() if str(k).isdigit()}
         try:
-            df_m = pd.read_csv("data/warehouse/Historico_Continuo.csv", low_memory=False)
-            latest = df_m["fecha"].max()
-            today = df_m[df_m["fecha"] == latest].copy()
-            my_mgr = delta.get("team_name") or resolve_active_user_identity().get("team_name") or ""
-            rivals = today[
-                ~today["propietario_liga"].isin(["Libre", "Mercado", my_mgr, None])
-                & today["propietario_liga"].notna()
-                & ~today["player_id"].isin(owned_pids)
-            ].copy()
+            rivals = self._load_live_rivals_df(delta, rules)
         except Exception as e:
             return f"⚠️ Error consultando base de datos de jugadores: {html.escape(str(e))}"
+        if rivals.empty:
+            return "⚠️ No hay datos de jugadores rivales disponibles en este momento."
 
         from src.utils.numeric import safe_num
         candidates = []
@@ -516,24 +639,15 @@ class TelegramDirectorBot:
         bal = float(delta.get("balance") or 0.0)
         rules = LeagueRulesEngine.load()
         phase_live = self._resolve_live_phase(rules)
-        is_dry = GeneralSettings.DRY_RUN
+        is_dry = GeneralSettings.DRY_RUN or (StrategySettings.AUTOPILOT_MODE == "DRY_RUN")
         if not phase_live.clauses_open and not is_dry:
             return (
                 f"⚠️ <b>Cláusulas cerradas ahora mismo ({html.escape(phase_live.phase_name)}).</b>\n"
                 f"Las cláusulas están bloqueadas durante las 48h previas a la jornada o con la jornada en juego."
             )
-        my_mgr = delta.get("team_name") or resolve_active_user_identity().get("team_name") or ""
-        owned_pids = {int(k) for k in (delta.get("owned_players_meta") or {}).keys() if str(k).isdigit()}
 
         try:
-            df_m = pd.read_csv("data/warehouse/Historico_Continuo.csv", low_memory=False)
-            latest = df_m["fecha"].max()
-            today = df_m[df_m["fecha"] == latest].copy()
-            rivals = today[
-                ~today["propietario_liga"].isin(["Libre", "Mercado", my_mgr, None])
-                & today["propietario_liga"].notna()
-                & ~today["player_id"].isin(owned_pids)
-            ].copy()
+            rivals = self._load_live_rivals_df(delta, rules)
         except Exception as e:
             return f"⚠️ Error consultando jugadores rivales: {html.escape(str(e))}"
 
@@ -572,7 +686,7 @@ class TelegramDirectorBot:
         if avail_max_bid is None:
             avail_max_bid = int(bal)
 
-        if avail_max_bid < clause and not GeneralSettings.DRY_RUN:
+        if avail_max_bid < clause and not is_dry:
             out_bids = delta.get("outgoing_bids") or []
             committed = delta.get("committed_bids_eur", 0)
             status_map = delta.get("live_player_status") or {}
@@ -606,7 +720,6 @@ class TelegramDirectorBot:
         )
 
         auth = self.delta_refresher._ensure_auth()
-        is_dry = GeneralSettings.DRY_RUN
         actions = BiwengerMarketActions(
             session=(auth.session if auth else None),
             league_id=int(delta.get("league_id") or 0),
@@ -682,7 +795,7 @@ class TelegramDirectorBot:
         off_id = int(q)
         delta = self.delta_refresher.fetch(max_cache_age_seconds=0)
         auth = self.delta_refresher.session_auth
-        is_dry = GeneralSettings.DRY_RUN
+        is_dry = GeneralSettings.DRY_RUN or (StrategySettings.AUTOPILOT_MODE == "DRY_RUN")
         actions = BiwengerMarketActions(
             session=(auth.session if auth else None),
             league_id=int(delta.get("league_id") or 0),
@@ -695,8 +808,11 @@ class TelegramDirectorBot:
         return f"❌ Error cancelando oferta {off_id}: {html.escape(str(res.get('detail', ''))[:200])}"
 
     def _cmd_recalcular(self) -> str:
+        if not self._ensure_warehouse_hydrated():
+            return "⚠️ No se puede recalcular el entrenador: el almacén local está vacío y no se pudo hidratar desde Sheets."
         from src.tools.strategy_engine.autopilot import AutopilotRunner
-        res = AutopilotRunner(mode=StrategySettings.AUTOPILOT_MODE).execute_cycle(
+        eff_mode = "DRY_RUN" if GeneralSettings.DRY_RUN else StrategySettings.AUTOPILOT_MODE
+        res = AutopilotRunner(mode=eff_mode).execute_cycle(
             generate_briefing=False, send_notifications=False
         )
         plan = res.get("plan") or {}
@@ -729,21 +845,24 @@ class TelegramDirectorBot:
             if str(t.get("player_id")) in missing_pids:
                 missing_names.append(t.get("nombre", f"ID {t.get('player_id')}"))
 
-        # 3. Trigger immediate Autopilot recovery
+        # 3. Trigger immediate Autopilot recovery respecting configured AUTOPILOT_MODE & DRY_RUN (never hardcode FULL_AUTO!)
+        if not self._ensure_warehouse_hydrated():
+            return (
+                f"🚨 <b>Baja detectada ({html.escape(', '.join(missing_names) or 'plantilla modificada')})</b>, "
+                f"pero el almacén local no pudo hidratarse desde Google Sheets. Ejecuta el workflow de recalculo manual."
+            )
         from src.tools.strategy_engine.autopilot import AutopilotRunner
-        rec_res = AutopilotRunner(mode="FULL_AUTO").execute_cycle(
+        eff_mode = "DRY_RUN" if GeneralSettings.DRY_RUN else StrategySettings.AUTOPILOT_MODE
+        rec_res = AutopilotRunner(mode=eff_mode).execute_cycle(
             generate_briefing=False, send_notifications=False
         )
         plan = rec_res.get("plan") or {}
         lu = plan.get("lineup") or {}
 
-        # 4. Find top counterattack clause targets
+        # 4. Find top counterattack clause targets (live API + warehouse fallback, zero CSV crash)
         rules = LeagueRulesEngine.load()
         try:
-            df_m = pd.read_csv("data/warehouse/Historico_Continuo.csv", low_memory=False)
-            latest_d = df_m["fecha"].max()
-            today = df_m[df_m["fecha"] == latest_d].copy()
-            rivals = today[~today["propietario_liga"].isin(["Libre", "Mercado", delta.get("team_name"), None]) & today["propietario_liga"].notna()].copy()
+            rivals = self._load_live_rivals_df(delta, rules)
             from src.utils.numeric import safe_num
             cands = []
             for _, r in rivals.iterrows():

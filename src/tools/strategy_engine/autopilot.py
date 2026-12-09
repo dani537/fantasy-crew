@@ -254,6 +254,36 @@ class AutopilotRunner:
             team_name=team_name,
             activation_delay_days=int(getattr(self.rules, "clause_activation_delay_days", 5) or 5),
         )
+        # Merge 100% live rival 5-day locks from GET /api/v2/owners/league/clause:
+        # Biwenger's /owners/league/clause returns ONLY players whose clauses are currently unlocked;
+        # any rival player absent from a live full-league response is clause-locked (<5d) or sold today!
+        for _rlp in (delta_state.get("rival_clause_locked_ids") or []):
+            try:
+                _rlpi = int(_rlp)
+                if _rlpi > 0:
+                    clause_locked_ids.add(_rlpi)
+            except (TypeError, ValueError):
+                continue
+        live_clauseable = delta_state.get("live_league_owners") or {}
+        if (
+            delta_state.get("is_live")
+            and delta_state.get("live_league_owners_complete")
+            and len(live_clauseable) >= 10
+            and not mkt_today.empty
+            and "propietario_liga" in mkt_today.columns
+        ):
+            unlocked_pids = {int(k) for k in live_clauseable.keys() if str(k).isdigit()}
+            rival_mask = (
+                ~mkt_today["propietario_liga"].astype(str).isin(["Mercado", "Libre", "", "None", "nan", team_name])
+                & mkt_today["propietario_liga"].notna()
+            )
+            for _rpid in mkt_today.loc[rival_mask, "player_id"].tolist():
+                try:
+                    _rpid_i = int(_rpid)
+                    if _rpid_i > 0 and _rpid_i not in unlocked_pids:
+                        clause_locked_ids.add(_rpid_i)
+                except (TypeError, ValueError):
+                    continue
 
         # Resolve exact calendar phase (`RoundPhaseContext`)
         full_cal = self.view.df_calendar
@@ -345,6 +375,20 @@ class AutopilotRunner:
             df_calendar=full_cal,
         )
         settled_jornadas = set(standings_snapshot.get("settled_jornadas") or [])
+        # Cross-check live /board `roundFinished` so we NEVER double-count pending_round_bonus after Biwenger pays at ~17:00
+        try:
+            lr_board = (delta_state.get("league_bulletin") or {}).get("latest_round") or {}
+            if isinstance(lr_board, dict):
+                lr_jn = int(lr_board.get("jornada_num") or 0)
+                if lr_jn <= 0 and lr_board.get("round_name"):
+                    import re as _re_lr
+                    _m_lr = _re_lr.search(r"(\d+)", str(lr_board.get("round_name")))
+                    if _m_lr:
+                        lr_jn = int(_m_lr.group(1))
+                if lr_jn > 0:
+                    settled_jornadas.add(lr_jn)
+        except Exception:
+            pass
 
         # Estimate conservative pending bonus from an active / just-finished complete round
         # whose payout arrives strictly BEFORE `phase_ctx.next_kickoff_ts` (0 € on kickoff day!).
@@ -426,6 +470,7 @@ class AutopilotRunner:
             "manager_id_by_name": delta_state.get("manager_id_by_name") or {},
             "sell_locked_ids": sell_locked_ids,
             "clause_locked_ids": clause_locked_ids,
+            "owned_players_meta": dict(owned_meta),
             "phase_ctx": phase_ctx,
             "target_jornada_num": phase_ctx.target_jornada_num,
             "is_kickoff_day": phase_ctx.must_be_solvent_now,
@@ -476,7 +521,7 @@ class AutopilotRunner:
                         SELECT DISTINCT player_id
                         FROM Decisiones_Pendientes
                         WHERE action_type = 'IMPORTANT_SALE'
-                          AND status IN ('APPROVED_EXECUTED', 'EXECUTED_MANUAL')
+                          AND status IN ('EXECUTED', 'APPROVED_EXECUTED', 'EXECUTED_MANUAL')
                           AND substr(created_at, 1, 10) >= ?
                           AND substr(created_at, 1, 10) <= ?
                         """,
@@ -728,6 +773,10 @@ class AutopilotRunner:
         final_mods = posture_ctrl.apply_llm_overrides(base_mods, supervisor_res.get("overrides"))
         causal_standings_ctx = {**st_snap, "posture_modifiers": final_mods.to_dict()}
 
+        is_lineup_only_phase = (self.trigger_phase == "FINAL_LINEUP_GUARD")
+        is_solvency_only_phase = (self.trigger_phase == "PRE_KICKOFF_SOLVENCY")
+        is_clause_window_phase = (self.trigger_phase == "PRE_CLAUSE_LOCK")
+
         # 3. Generate Daily Plan via MILP + Replacement Cost NPV Solver
         raw_plan = self.optimizer.generate_daily_plan(
             current_date=ctx["date"],
@@ -759,7 +808,30 @@ class AutopilotRunner:
             llm_overrides=supervisor_res.get("overrides"),
             compute_pre_close_ladders=(self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT")),
             pending_round_bonus_eur=float(ctx.get("pending_round_bonus_eur") or 0.0),
+            pending_bonus_expected_payout_ts=(ctx.get("pending_round_bonus") or {}).get("expected_payout_ts"),
+            allow_routine_sales=(not is_solvency_only_phase and not is_lineup_only_phase),
+            allow_solvency_sales=(not is_lineup_only_phase),
         )
+
+        # Pre-compute which clauses will defer to PRE_CLAUSE_LOCK so Guardrails doesn't falsely
+        # deduct deferred night snipes from today's projected cash or starve morning bids.
+        eff_timing = final_mods.clause_timing_preference if final_mods.clause_timing_preference != "AUTO" else StrategySettings.CLAUSE_TIMING_MODE
+        deferred_clause_pids: Set[int] = set()
+        if (
+            self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT")
+            and float(phase_ctx.hours_to_clause_lock) > 3.0
+            and eff_timing in ("PRE_LOCK_SURGICAL", "HYBRID")
+        ):
+            for _c_pre in (raw_plan.get("clause_snipes") or []):
+                _amt_pre = float(_c_pre.get("amount") or 0.0)
+                _mp_pre = float(_c_pre.get("market_price") or _amt_pre or 1.0)
+                _rat_pre = float(_c_pre.get("clause_ratio") or (_amt_pre / max(1.0, _mp_pre)))
+                _ultra_pre = (_rat_pre <= 1.35 and float(_c_pre.get("delta_xp_xi", 0.0)) >= 2.0)
+                if not _ultra_pre:
+                    try:
+                        deferred_clause_pids.add(int(_c_pre["player_id"]))
+                    except (KeyError, TypeError, ValueError):
+                        pass
 
         # 4. Guardrails v3 Validation
         squad_val = float(pd.to_numeric(ctx["squad_df"]["precio"], errors="coerce").fillna(0).sum()) if not ctx["squad_df"].empty else 0.0
@@ -776,6 +848,7 @@ class AutopilotRunner:
             auto_execute_important_sales=(self.mode != "SEMI_AUTO"),
             pending_round_bonus_eur=float(ctx.get("pending_round_bonus_eur") or 0.0),
             auto_execute_clauses=(self.mode == "FULL_AUTO"),
+            deferred_clause_pids=deferred_clause_pids,
         )
         approved_plan = validated["approved_plan"]
         offers_meta_map: Dict[int, Dict[str, Any]] = ctx.get("offers_meta_by_pid") or {}
@@ -794,10 +867,6 @@ class AutopilotRunner:
         offer_id_map: Dict[int, int] = ctx["offer_id_by_pid"]
         mgr_id_map: Dict[str, int] = ctx["manager_id_by_name"]
         mgr_id_map_ci: Dict[str, int] = {str(k).strip().lower(): int(v) for k, v in mgr_id_map.items() if k and v}
-
-        is_lineup_only_phase = (self.trigger_phase == "FINAL_LINEUP_GUARD")
-        is_solvency_only_phase = (self.trigger_phase == "PRE_KICKOFF_SOLVENCY")
-        is_clause_window_phase = (self.trigger_phase == "PRE_CLAUSE_LOCK")
 
         # 5.0 Evaluate & Handle Rival Negotiations (reject overpriced counterOffers, free stale bid credit)
         rival_negotiations = self._evaluate_rival_negotiations(
@@ -836,7 +905,13 @@ class AutopilotRunner:
             acquired_pids_now = set(neg_res["acquired_pids"])
 
         executed_sales_cash_gain = 0.0
+        executed_sales_vm_sold = 0.0
+        executed_sales_max_bid_delta = 0.0
+        queued_important_sales_eur = 0.0
         sold_pids_now: Set[int] = set()
+        executed_solvency_sales: List[Dict[str, Any]] = []
+        executed_routine_sales: List[Dict[str, Any]] = []
+        credit_ratio = float(getattr(self.rules, "credit_limit_ratio", 0.25) or 0.0)
 
         # 5A. Pre-Kickoff Solvency Sales
         is_solvency_emergency = (
@@ -846,19 +921,77 @@ class AutopilotRunner:
         )
         if not is_lineup_only_phase and not is_clause_window_phase:
             if self.mode == "FULL_AUTO" or (self.mode == "SEMI_AUTO" and is_solvency_emergency) or self.dry_run:
-                for s in approved_plan.get("solvency_sales", []):
+                solv_candidates = list(approved_plan.get("solvency_sales", []))
+                # Defense-in-depth: if PRE_KICKOFF_SOLVENCY received routine_sales (e.g. mocked plan) while still in debt,
+                # include them as solvency rescue so we NEVER enter kickoff negative!
+                extra_solv_from_routine: List[Dict[str, Any]] = []
+                if is_solvency_only_phase and ctx["current_cash"] < 0:
+                    solv_pids_seen = {int(x.get("player_id") or 0) for x in solv_candidates}
+                    for rs in approved_plan.get("routine_sales", []):
+                        if int(rs.get("player_id") or 0) not in solv_pids_seen:
+                            extra_solv_from_routine.append(rs)
+                for s in solv_candidates:
                     try:
                         pid = int(s["player_id"])
                         oid = int(offer_id_map.get(pid, pid if self.dry_run else 0))
                         if oid > 0:
                             res = market_actions.accept_offer(oid)
                             if self._is_action_succeeded(res):
-                                executed_sales_cash_gain += float(s.get("sale_price", 0) or 0)
+                                sp_f = float(s.get("sale_price", 0) or 0)
+                                vm_f = float(s.get("market_price", sp_f) or sp_f)
+                                executed_sales_cash_gain += sp_f
+                                executed_sales_vm_sold += vm_f
+                                executed_sales_max_bid_delta += (sp_f - credit_ratio * vm_f)
+                                executed_solvency_sales.append(s)
                             if self._is_live_action_executed(res):
                                 sold_pids_now.add(pid)
-                            execution_results.append({"type": "SOLVENCY_SALE", "target": s["nombre"], "res": res})
+                            execution_results.append({
+                                "type": "SOLVENCY_SALE",
+                                "target": s["nombre"],
+                                "player_id": pid,
+                                "amount": int(s.get("sale_price", 0) or 0),
+                                "res": res,
+                            })
                     except Exception as e:
-                        execution_results.append({"type": "SOLVENCY_SALE", "target": s.get("nombre", str(s)), "res": {"status": "ERROR", "detail": str(e)}})
+                        execution_results.append({
+                            "type": "SOLVENCY_SALE",
+                            "target": s.get("nombre", str(s)),
+                            "player_id": int(s.get("player_id") or 0),
+                            "amount": int(s.get("sale_price", 0) or 0),
+                            "res": {"status": "ERROR", "detail": str(e)},
+                        })
+                for s in extra_solv_from_routine:
+                    if float(ctx["current_cash"]) + executed_sales_cash_gain >= 0.0:
+                        break
+                    try:
+                        pid = int(s["player_id"])
+                        oid = int(offer_id_map.get(pid, pid if self.dry_run else 0))
+                        if oid > 0:
+                            res = market_actions.accept_offer(oid)
+                            if self._is_action_succeeded(res):
+                                sp_f = float(s.get("sale_price", 0) or 0)
+                                vm_f = float(s.get("market_price", sp_f) or sp_f)
+                                executed_sales_cash_gain += sp_f
+                                executed_sales_vm_sold += vm_f
+                                executed_sales_max_bid_delta += (sp_f - credit_ratio * vm_f)
+                                executed_solvency_sales.append(s)
+                            if self._is_live_action_executed(res):
+                                sold_pids_now.add(pid)
+                            execution_results.append({
+                                "type": "SOLVENCY_SALE",
+                                "target": s["nombre"],
+                                "player_id": pid,
+                                "amount": int(s.get("sale_price", 0) or 0),
+                                "res": res,
+                            })
+                    except Exception as e:
+                        execution_results.append({
+                            "type": "SOLVENCY_SALE",
+                            "target": s.get("nombre", str(s)),
+                            "player_id": int(s.get("player_id") or 0),
+                            "amount": int(s.get("sale_price", 0) or 0),
+                            "res": {"status": "ERROR", "detail": str(e)},
+                        })
 
         # 5B. Routine Sales vs Important Sales (Human-Gated in SEMI_AUTO!)
         if not is_lineup_only_phase and not is_solvency_only_phase and not is_clause_window_phase:
@@ -884,23 +1017,45 @@ class AutopilotRunner:
                             payload=s,
                         )
                         queued_decisions.append(dec_id)
+                        queued_important_sales_eur += float(s.get("sale_price", 0) or 0)
                     elif self.mode == "FULL_AUTO" or (self.mode == "SEMI_AUTO" and StrategySettings.AUTONOMOUS_ROUTINE_SALES_IN_SEMI_AUTO) or self.dry_run:
                         if oid > 0:
                             res = market_actions.accept_offer(oid)
                             if self._is_action_succeeded(res):
-                                executed_sales_cash_gain += float(s.get("sale_price", 0) or 0)
+                                sp_f = float(s.get("sale_price", 0) or 0)
+                                vm_f = float(s.get("market_price", sp_f) or sp_f)
+                                executed_sales_cash_gain += sp_f
+                                executed_sales_vm_sold += vm_f
+                                executed_sales_max_bid_delta += (sp_f - credit_ratio * vm_f)
+                                executed_routine_sales.append(s)
                             if self._is_live_action_executed(res):
                                 sold_pids_now.add(pid)
-                            execution_results.append({"type": "ROUTINE_SALE", "target": s["nombre"], "res": res})
+                            execution_results.append({
+                                "type": "ROUTINE_SALE",
+                                "target": s["nombre"],
+                                "player_id": pid,
+                                "amount": int(s.get("sale_price", 0) or 0),
+                                "res": res,
+                            })
                 except Exception as e:
-                    execution_results.append({"type": "ROUTINE_SALE", "target": s.get("nombre", str(s)), "res": {"status": "ERROR", "detail": str(e)}})
+                    execution_results.append({
+                        "type": "ROUTINE_SALE",
+                        "target": s.get("nombre", str(s)),
+                        "player_id": int(s.get("player_id") or 0),
+                        "amount": int(s.get("sale_price", 0) or 0),
+                        "res": {"status": "ERROR", "detail": str(e)},
+                    })
+
+        # Keep approved_plan sales strictly truthful to what actually succeeded in this phase
+        approved_plan["solvency_sales"] = executed_solvency_sales
+        approved_plan["routine_sales"] = executed_routine_sales
+        approved_plan["all_sales"] = executed_solvency_sales + executed_routine_sales
 
         # 5C. Release Clauses & Defensive Shields
         #   - SEMI_AUTO: Always human-gated in `Decisiones_Pendientes`.
         #   - FULL_AUTO: Autonomous up to `min(HARD_CAP_25M, max(6M, 45% Net Equity))` when solvent,
         #     respecting `clause_timing_mode` (IMMEDIATE | PRE_LOCK_SURGICAL | HYBRID).
         high_value_clause_alerts: List[Dict[str, Any]] = []
-        eff_timing = final_mods.clause_timing_preference if final_mods.clause_timing_preference != "AUTO" else StrategySettings.CLAUSE_TIMING_MODE
         net_equity = max(0.0, float(ctx["current_cash"]) + squad_val)
         dyn_clause_cap = min(
             StrategySettings.AUTONOMOUS_CLAUSE_HARD_CAP_EUR,
@@ -909,9 +1064,13 @@ class AutopilotRunner:
         running_cash_for_clauses = float(ctx["current_cash"]) + float(executed_sales_cash_gain) - float(spent_cash_neg)
         live_available_max_bid = max(
             0.0,
-            float(base_max_bid) + float(freed_credit_eur) + float(executed_sales_cash_gain) - float(spent_credit_neg),
+            float(base_max_bid) + float(freed_credit_eur) + float(executed_sales_max_bid_delta) - float(spent_credit_neg),
         )
+        executed_clause_cash_spend = 0.0
+        executed_shield_cash_spend = 0.0
         if self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT", "PRE_CLAUSE_LOCK"):
+            executed_clauses: List[Dict[str, Any]] = []
+            deferred_clauses: List[Dict[str, Any]] = []
             for c in approved_plan.get("clause_snipes", []):
                 try:
                     pid = int(c["player_id"])
@@ -921,27 +1080,28 @@ class AutopilotRunner:
                     owner_uid = int(mgr_id_map.get(seller_s, 0) or mgr_id_map_ci.get(seller_s.strip().lower(), 0))
                     amt = int(c["amount"])
 
-                    # Strategy-driven clause cadence gate before PRE_CLAUSE_LOCK
-                    if self.trigger_phase != "PRE_CLAUSE_LOCK" and float(phase_ctx.hours_to_clause_lock) > 52.0:
-                        high_conv = (
-                            float(c.get("delta_xp_xi", 0.0)) >= 1.50
-                            or scarcity_pre.get("free_ge_5m", 99) <= 6
+                    # Strategy-driven clause cadence gate before PRE_CLAUSE_LOCK:
+                    # Defer to PRE_CLAUSE_LOCK whenever > 3.0h remain before the 48h lock (prevents rival retaliation!),
+                    # executing immediately only for rare ultra-bargains (ratio <= 1.35x & delta_xp >= 2.0).
+                    if self.trigger_phase != "PRE_CLAUSE_LOCK" and float(phase_ctx.hours_to_clause_lock) > 3.0:
+                        clause_ratio_c = float(
+                            c.get("clause_ratio")
+                            or (amt / max(1.0, float(c.get("market_price") or amt)))
                         )
-                        if eff_timing == "PRE_LOCK_SURGICAL" and float(c.get("delta_xp_xi", 0.0)) < 2.20:
+                        ultra_bargain_now = (clause_ratio_c <= 1.35 and float(c.get("delta_xp_xi", 0.0)) >= 2.0)
+                        if eff_timing in ("PRE_LOCK_SURGICAL", "HYBRID") and not ultra_bargain_now:
                             execution_results.append({
                                 "type": "CLAUSE_DEFERRED",
                                 "target": c["nombre"],
+                                "player_id": pid,
                                 "amount": amt,
-                                "res": {"status": "DEFERRED_TO_PRE_LOCK", "timing": eff_timing, "hours_to_lock": round(phase_ctx.hours_to_clause_lock, 1)},
+                                "res": {
+                                    "status": "DEFERRED_TO_PRE_LOCK",
+                                    "timing": eff_timing,
+                                    "hours_to_lock": round(phase_ctx.hours_to_clause_lock, 1),
+                                },
                             })
-                            continue
-                        if eff_timing == "HYBRID" and not high_conv:
-                            execution_results.append({
-                                "type": "CLAUSE_DEFERRED",
-                                "target": c["nombre"],
-                                "amount": amt,
-                                "res": {"status": "DEFERRED_TO_PRE_LOCK", "timing": eff_timing, "hours_to_lock": round(phase_ctx.hours_to_clause_lock, 1)},
-                            })
+                            deferred_clauses.append({**c, "deferred_to": "PRE_CLAUSE_LOCK", "hours_to_lock": round(phase_ctx.hours_to_clause_lock, 1)})
                             continue
 
                     is_solvent_clause = bool(ctx.get("is_solvent", True)) and ((running_cash_for_clauses - amt) >= 0.0)
@@ -972,14 +1132,30 @@ class AutopilotRunner:
                             execution_results.append({
                                 "type": "CLAUSE_SNIPE",
                                 "target": c["nombre"],
+                                "player_id": pid,
                                 "amount": amt,
                                 "res": {"status": "ERROR", "detail": f"OWNER_USER_ID_NOT_FOUND ({seller_s})"},
+                            })
+                            continue
+                        if amt > live_available_max_bid and (ctx.get("is_live_api") or not self.dry_run):
+                            execution_results.append({
+                                "type": "CLAUSE_SNIPE",
+                                "target": c["nombre"],
+                                "player_id": pid,
+                                "amount": amt,
+                                "res": {
+                                    "status": "BLOCKED_AVAILABLE_MAX_BID",
+                                    "amount": amt,
+                                    "available_max_bid": int(live_available_max_bid),
+                                },
                             })
                             continue
                         res = market_actions.pay_clause(player_id=pid, amount=amt, owner_user_id=owner_uid)
                         if self._is_action_succeeded(res):
                             running_cash_for_clauses -= amt
+                            executed_clause_cash_spend += amt
                             live_available_max_bid = max(0.0, live_available_max_bid - amt)
+                            executed_clauses.append(c)
                             if self._is_live_action_executed(res) or self.dry_run:
                                 acquired_pids_now.add(pid)
                         is_hi_val = self._is_action_succeeded(res) and (amt > StrategySettings.AUTONOMOUS_CLAUSE_MAX_EUR)
@@ -993,18 +1169,30 @@ class AutopilotRunner:
                         execution_results.append({
                             "type": "CLAUSE_SNIPE",
                             "target": c["nombre"],
+                            "player_id": pid,
                             "amount": amt,
                             "seller": seller_s,
                             "high_value_alert": is_hi_val,
                             "res": res,
                         })
                 except Exception as e:
-                    execution_results.append({"type": "CLAUSE_SNIPE", "target": c.get("nombre", str(c)), "res": {"status": "ERROR", "detail": str(e)}})
+                    execution_results.append({
+                        "type": "CLAUSE_SNIPE",
+                        "target": c.get("nombre", str(c)),
+                        "player_id": int(c.get("player_id") or 0),
+                        "amount": int(c.get("amount") or 0),
+                        "res": {"status": "ERROR", "detail": str(e)},
+                    })
+            approved_plan["clause_snipes"] = executed_clauses
+            approved_plan["deferred_clause_snipes"] = deferred_clauses
 
+            executed_shields: List[Dict[str, Any]] = []
+            owned_meta_ctx = ctx.get("owned_players_meta") or {}
             for sh in approved_plan.get("defensive_shields", []):
                 try:
                     pid = int(sh["player_id"])
                     spend = int(sh["recommended_cash_spend"])
+                    cur_inv = int((owned_meta_ctx.get(str(pid)) or {}).get("invested") or 0)
                     if self.mode == "SEMI_AUTO":
                         dec_id = self.memory.queue_pending_decision(
                             action_type="DEFENSIVE_SHIELD",
@@ -1014,26 +1202,75 @@ class AutopilotRunner:
                             market_price_eur=int(sh["market_price"]),
                             rationale=sh["reason"],
                             expires_hours=max(1, int(max(1.0, phase_ctx.hours_to_clause_lock))),
-                            payload=sh,
+                            payload={**sh, "current_invested_eur": cur_inv},
                         )
                         queued_decisions.append(dec_id)
                     elif self.mode == "FULL_AUTO" or self.dry_run:
-                        res = market_actions.raise_clause(player_id=pid, increment_eur=spend)
+                        if spend > running_cash_for_clauses:
+                            execution_results.append({
+                                "type": "DEFENSIVE_SHIELD",
+                                "target": sh["nombre"],
+                                "player_id": pid,
+                                "amount": spend,
+                                "res": {
+                                    "status": "BLOCKED_INSUFFICIENT_CASH",
+                                    "amount": spend,
+                                    "available_cash": int(running_cash_for_clauses),
+                                },
+                            })
+                            continue
+                        if spend > live_available_max_bid and (ctx.get("is_live_api") or not self.dry_run):
+                            execution_results.append({
+                                "type": "DEFENSIVE_SHIELD",
+                                "target": sh["nombre"],
+                                "player_id": pid,
+                                "amount": spend,
+                                "res": {
+                                    "status": "BLOCKED_AVAILABLE_MAX_BID",
+                                    "amount": spend,
+                                    "available_max_bid": int(live_available_max_bid),
+                                },
+                            })
+                            continue
+                        res = market_actions.raise_clause(
+                            player_id=pid,
+                            increment_eur=spend,
+                            current_invested_eur=cur_inv,
+                        )
                         if self._is_action_succeeded(res):
                             running_cash_for_clauses -= spend
+                            executed_shield_cash_spend += spend
                             live_available_max_bid = max(0.0, live_available_max_bid - spend)
-                        execution_results.append({"type": "DEFENSIVE_SHIELD", "target": sh["nombre"], "res": res})
+                            executed_shields.append(sh)
+                        execution_results.append({
+                            "type": "DEFENSIVE_SHIELD",
+                            "target": sh["nombre"],
+                            "player_id": pid,
+                            "amount": spend,
+                            "res": res,
+                        })
                 except Exception as e:
-                    execution_results.append({"type": "DEFENSIVE_SHIELD", "target": sh.get("nombre", str(sh)), "res": {"status": "ERROR", "detail": str(e)}})
+                    execution_results.append({
+                        "type": "DEFENSIVE_SHIELD",
+                        "target": sh.get("nombre", str(sh)),
+                        "player_id": int(sh.get("player_id") or 0),
+                        "amount": int(sh.get("recommended_cash_spend") or 0),
+                        "res": {"status": "ERROR", "detail": str(e)},
+                    })
+            approved_plan["defensive_shields"] = executed_shields
+        else:
+            approved_plan["clause_snipes"] = []
+            approved_plan["deferred_clause_snipes"] = []
+            approved_plan["defensive_shields"] = []
 
         # 5D. Autonomous Market Bids (Guarded against duplicate outgoing bids & live available_max_bid!)
-        #     When DEFER_COMPUTER_BIDS_TO_PRE_CLOSE=True in MORNING_FULL:
+        #     When DEFER_COMPUTER_BIDS_TO_PRE_CLOSE=True in MORNING_FULL or POST_ROUND_SETTLEMENT:
         #       - Rival direct offers execute immediately (rivals negotiate during the day).
         #       - Computer ('Mercado') targets are staged in `Pujas_Recamara` for the 06:57 sniper.
         staged_pre_close_bids: List[Dict[str, Any]] = []
         defer_computer_bids = (
             bool(StrategySettings.DEFER_COMPUTER_BIDS_TO_PRE_CLOSE)
-            and self.trigger_phase == "MORNING_FULL"
+            and self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT")
         )
         if self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT"):
             can_bid = (
@@ -1114,11 +1351,14 @@ class AutopilotRunner:
                     bids_to_execute_now = list(approved_plan.get("market_bids") or [])
 
                 rival_cooldowns = self.memory.get_rival_bid_cooldowns(today_iso=str(ctx.get("date") or "")[:10])
+                executed_market_bids: List[Dict[str, Any]] = []
+                skipped_market_bids: List[Dict[str, Any]] = []
                 for b in bids_to_execute_now:
                     try:
                         b_pid = int(b["player_id"])
                         b_amt = int(b["amount"])
                         if b_pid in acquired_pids_now:
+                            skipped_market_bids.append({**b, "skip_reason": "ALREADY_ACQUIRED"})
                             continue
                         seller_name = str(b.get("seller", "Mercado"))
                         if seller_name not in ("Mercado", "Libre", "", "None"):
@@ -1138,6 +1378,7 @@ class AutopilotRunner:
                                             "cooldown_until": cd_rec.get("until"),
                                         },
                                     })
+                                    skipped_market_bids.append({**b, "skip_reason": "SKIPPED_RIVAL_COOLDOWN"})
                                     continue
                         prev_bid = remaining_outgoing_by_pid.get(b_pid, 0)
                         if prev_bid > 0 and prev_bid >= int(b_amt * 0.90):
@@ -1146,6 +1387,7 @@ class AutopilotRunner:
                                 "target": b["nombre"],
                                 "res": {"status": "SKIPPED_DUPLICATE_OUTGOING_BID", "existing_amount": prev_bid},
                             })
+                            skipped_market_bids.append({**b, "skip_reason": "SKIPPED_DUPLICATE_OUTGOING_BID"})
                             continue
                         if b_amt > live_available_max_bid:
                             execution_results.append({
@@ -1157,6 +1399,7 @@ class AutopilotRunner:
                                     "available_max_bid": int(live_available_max_bid),
                                 },
                             })
+                            skipped_market_bids.append({**b, "skip_reason": "BLOCKED_AVAILABLE_MAX_BID"})
                             continue
                         is_rival_seller = seller_name not in ("Mercado", "Libre", "", "None")
                         seller_uid = (
@@ -1170,6 +1413,7 @@ class AutopilotRunner:
                                 "target": b["nombre"],
                                 "res": {"status": "ERROR", "detail": f"SELLER_USER_ID_NOT_FOUND ({seller_name})"},
                             })
+                            skipped_market_bids.append({**b, "skip_reason": "SELLER_USER_ID_NOT_FOUND"})
                             continue
                         res = market_actions.place_bid(
                             player_id=b_pid,
@@ -1178,11 +1422,40 @@ class AutopilotRunner:
                         )
                         if self._is_action_succeeded(res):
                             live_available_max_bid = max(0.0, live_available_max_bid - b_amt)
+                            executed_market_bids.append(b)
+                        else:
+                            skipped_market_bids.append({**b, "skip_reason": str(res.get("status", "ERROR"))})
                         execution_results.append({"type": "MARKET_BID", "target": b["nombre"], "res": res})
                     except Exception as e:
+                        skipped_market_bids.append({**b, "skip_reason": "ERROR"})
                         execution_results.append({"type": "MARKET_BID", "target": b.get("nombre", str(b)), "res": {"status": "ERROR", "detail": str(e)}})
+                approved_plan["market_bids"] = executed_market_bids
+                approved_plan["skipped_market_bids"] = skipped_market_bids
+        else:
+            approved_plan["market_bids"] = []
+            approved_plan["staged_pre_close_bids"] = []
 
         rival_negotiations["effective_available_max_bid"] = int(max(0.0, live_available_max_bid))
+
+        # Recompute actual post-execution projected cash & solvency truthfully (never claim solvent if a sale failed!)
+        actual_projected_cash = (
+            float(ctx["current_cash"])
+            + float(executed_sales_cash_gain)
+            - float(spent_cash_neg)
+            - float(executed_clause_cash_spend)
+            - float(executed_shield_cash_spend)
+        )
+        actual_projected_cash_with_pending = actual_projected_cash + float(queued_important_sales_eur)
+        rem_squad_val_post = max(0.0, float(squad_val) - float(executed_sales_vm_sold))
+        credit_line_post = float(credit_ratio) * rem_squad_val_post
+        actual_is_safe = (
+            (actual_projected_cash >= -0.5)
+            if bool(ctx.get("is_kickoff_day"))
+            else (actual_projected_cash + credit_line_post >= 0.0)
+        )
+        validated["projected_cash"] = actual_projected_cash
+        validated["projected_cash_with_pending_sales"] = actual_projected_cash_with_pending
+        validated["is_safe"] = actual_is_safe
 
         # 5E. Optimal MILP Starting XI Sync (Daily morning + Pre-kickoff Solvency + Final 30m Anti-Injury Guard!)
         lineup_info = approved_plan.get("lineup", {})
@@ -1203,13 +1476,15 @@ class AutopilotRunner:
                 try:
                     sync_res = market_actions.sync_market_listings(
                         desired_listings=approved_plan.get("preventive_listings", []),
-                        currently_listed_pids=ctx["currently_listed_pids"],
+                        currently_listed_pids=(set(ctx["currently_listed_pids"]) - sold_pids_now),
                         max_slots=self.rules.market_max_user_sales,
                     )
                     for sr in sync_res:
                         execution_results.append({"type": "MARKET_LISTING_SYNC", "res": sr})
                 except Exception as e:
                     execution_results.append({"type": "MARKET_LISTING_SYNC", "res": {"status": "ERROR", "detail": str(e)}})
+        else:
+            approved_plan["preventive_listings"] = []
 
         # 5G. Reconcile Human-Gated Pending Decisions against Live/Post-Execution State
         initial_owned_pids = (
@@ -1235,8 +1510,8 @@ class AutopilotRunner:
         if ctx.get("is_live_api"):
             live_official_max_bid = float(
                 self.rules.compute_max_official_bid(
-                    float(ctx["current_cash"]) + float(executed_sales_cash_gain) - float(spent_cash_neg),
-                    squad_val,
+                    running_cash_for_clauses,
+                    rem_squad_val_post,
                 )
             )
         if not self.dry_run:
@@ -1304,12 +1579,17 @@ class AutopilotRunner:
                 ),
             )
 
-        # Load outcomes executed ~1h ago by the 06:57 PRE_MARKET_CLOSE sniper (so the 08:00 chronicle reports them!)
+        # Load outcomes executed ~1h ago by the 06:57 PRE_MARKET_CLOSE sniper & reconcile vs actual 07:03 /board + owned_pids!
         today_close_iso = _now_local().strftime("%Y-%m-%d") if self.use_live_delta else str(ctx.get("date") or "")[:10]
-        pre_close_outcomes_today = [
+        raw_pre_close_outcomes = [
             row for row in self.memory.get_staged_bids_for_close_date(today_close_iso)
             if str(row.get("status") or "").upper() != "ARMED"
         ]
+        pre_close_outcomes_today = self._reconcile_pre_close_outcomes(
+            outcomes=raw_pre_close_outcomes,
+            ctx=ctx,
+            today_close_iso=today_close_iso,
+        )
         sniper_missed_bids = [
             row for row in pre_close_outcomes_today
             if str(row.get("status") or "").upper() == "EXPIRED"
@@ -1456,7 +1736,10 @@ class AutopilotRunner:
             str(s.get("nombre", "")): s
             for s in ((approved_plan.get("solvency_sales") or []) + (approved_plan.get("routine_sales") or []))
         }
-        clauses_by_name = {str(c.get("nombre", "")): c for c in (approved_plan.get("clause_snipes") or [])}
+        clauses_by_name = {
+            str(c.get("nombre", "")): c
+            for c in ((approved_plan.get("clause_snipes") or []) + (approved_plan.get("deferred_clause_snipes") or []))
+        }
         shields_by_name = {str(sh.get("nombre", "")): sh for sh in (approved_plan.get("defensive_shields") or [])}
         pid_to_name: Dict[int, str] = {}
         for _df_src in (ctx.get("squad_df"), ctx.get("market_today_df")):
@@ -2006,6 +2289,116 @@ class AutopilotRunner:
             parts.append(f"Crédito total comprometido en pujas abiertas: {rival_negotiations['total_locked_credit_eur']:,}€")
         return " | ".join(parts) if parts else "Ninguna negociación activa con rivales."
 
+    def _reconcile_pre_close_outcomes(
+        self,
+        outcomes: List[Dict[str, Any]],
+        ctx: Dict[str, Any],
+        today_close_iso: str,
+    ) -> List[Dict[str, Any]]:
+        """
+        Reconciles 06:57 Sniper `EXECUTED` bids against actual 07:03 market settlement
+        (`/board` `today_market_auctions` + current live `owned_pids` squad) so emails,
+        chronicles, and `Pujas_Recamara` NEVER misreport a lost bid as a won signing.
+        """
+        if not outcomes:
+            return []
+
+        squad_df = ctx.get("squad_df")
+        owned_pids: Set[int] = set()
+        if isinstance(squad_df, pd.DataFrame) and not squad_df.empty and "player_id" in squad_df.columns:
+            owned_pids = {
+                int(x) for x in pd.to_numeric(squad_df["player_id"], errors="coerce").dropna().astype(int).tolist()
+                if int(x) > 0
+            }
+
+        team_id = int(ctx.get("team_id") or 0)
+        team_name_low = str(ctx.get("team_name") or "").strip().lower()
+        bulletin = ctx.get("league_bulletin") if isinstance(ctx.get("league_bulletin"), dict) else {}
+        auctions_by_pid: Dict[int, Dict[str, Any]] = {}
+        for auc in (bulletin.get("today_market_auctions") or []):
+            if not isinstance(auc, dict):
+                continue
+            apid = int(auc.get("player_id") or 0)
+            if apid <= 0:
+                continue
+            d_iso = str(auc.get("date_iso") or "")[:10]
+            age_h = auc.get("hours_ago")
+            if d_iso == today_close_iso or (age_h is not None and float(age_h) <= 18.0):
+                # Prefer most recent auction entry for this player
+                if apid not in auctions_by_pid:
+                    auctions_by_pid[apid] = auc
+
+        # Also check whether 07:03 settlement has already passed for `today_close_iso`
+        now_loc = _now_local()
+        now_iso = now_loc.strftime("%Y-%m-%d")
+        past_settlement = (
+            (now_iso > today_close_iso)
+            or (now_iso == today_close_iso and (now_loc.hour > 7 or (now_loc.hour == 7 and now_loc.minute >= 10)))
+        )
+
+        reconciled: List[Dict[str, Any]] = []
+        db_updates: List[Dict[str, Any]] = []
+
+        for raw_row in outcomes:
+            row = dict(raw_row)
+            st_u = str(row.get("status") or "").upper()
+            pid = int(row.get("player_id") or 0)
+            exec_amt = int(row.get("executed_amount") or 0)
+            if st_u not in ("EXECUTED", "WON", "OUTBID"):
+                reconciled.append(row)
+                continue
+
+            auc = auctions_by_pid.get(pid)
+            new_status = st_u
+            new_detail = str(row.get("execution_detail") or "")
+
+            if pid > 0 and pid in owned_pids:
+                new_status = "WON"
+                if auc and int(auc.get("amount") or 0) > 0:
+                    row["winning_amount"] = int(auc["amount"])
+                    row["winner_name"] = str(auc.get("winner_name") or ctx.get("team_name") or "")
+                new_detail = f"Fichaje ganado a las 07:03 ({exec_amt:,} €)"
+            elif auc is not None:
+                w_id = int(auc.get("winner_id") or 0)
+                w_name = str(auc.get("winner_name") or "Rival")
+                w_amt = int(auc.get("amount") or 0)
+                if (team_id > 0 and w_id == team_id) or (team_name_low and w_name.strip().lower() == team_name_low):
+                    new_status = "WON"
+                    row["winner_name"] = w_name
+                    row["winning_amount"] = w_amt
+                    new_detail = f"Fichaje ganado a las 07:03 ({w_amt:,} €)"
+                else:
+                    new_status = "OUTBID"
+                    row["winner_name"] = w_name
+                    row["winning_amount"] = w_amt
+                    diff_e = max(0, w_amt - exec_amt)
+                    new_detail = f"Puja superada por {w_name} ({w_amt:,} €, diff -{diff_e:,} €)"
+            elif st_u == "EXECUTED" and past_settlement and self.use_live_delta:
+                # Past 07:10 local time and player is NOT in our live squad -> definitely lost the auction
+                new_status = "OUTBID"
+                new_detail = f"Puja no ganada tras resolución 07:03 (pujamos {exec_amt:,} €)"
+
+            row["status"] = new_status
+            row["execution_detail"] = new_detail
+            reconciled.append(row)
+
+            if new_status != st_u and row.get("stage_id"):
+                db_updates.append({
+                    "stage_id": str(row["stage_id"]),
+                    "status": new_status,
+                    "live_rivals_seen": str(row.get("live_rivals_seen") or ""),
+                    "executed_amount": exec_amt,
+                    "execution_detail": new_detail,
+                })
+
+        if db_updates and not self.dry_run:
+            try:
+                self.memory.update_staged_bids_batch(db_updates)
+            except Exception as e_rec:
+                print(f"⚠️ No se pudo persistir reconciliación WON/OUTBID en Pujas_Recamara: {e_rec}")
+
+        return reconciled
+
     def _generate_daily_chronicle(
         self,
         ctx: Dict[str, Any],
@@ -2070,10 +2463,11 @@ class AutopilotRunner:
                 else:
                     clause_status_by_target[tgt] = st or "DESCONOCIDO"
 
+        all_clauses_for_chronicle = list(plan.get("clause_snipes") or []) + list(plan.get("deferred_clause_snipes") or [])
         clauses = ", ".join(
             f"{c['nombre']} ({int(c['amount']):,} € a {c.get('seller', '')} · "
-            f"{clause_status_by_target.get(str(c['nombre']), 'EN COLA /aprobar' if self.mode == 'SEMI_AUTO' else 'PLANIFICADO')})"
-            for c in (plan.get("clause_snipes") or [])
+            f"{('DIFERIDO A PRE_CLAUSE_LOCK (faltan ' + str(c.get('hours_to_lock', '?')) + 'h)') if c.get('deferred_to') else clause_status_by_target.get(str(c['nombre']), 'EN COLA /aprobar' if self.mode == 'SEMI_AUTO' else 'PLANIFICADO')})"
+            for c in all_clauses_for_chronicle
         ) or "Ninguno"
         shields = ", ".join(
             f"{sh['nombre']} (+{int(sh['recommended_cash_spend']):,} €)"
@@ -2112,12 +2506,24 @@ class AutopilotRunner:
             f"{' [reserva]' if b.get('is_backup') else ''})"
             for b in (staged_pre_close_bids or [])
         )
-        pre_close_str = ", ".join(
-            f"{r.get('nombre')} [{r.get('status')}]"
-            f"{' ' + _eur(r.get('executed_amount')) if int(r.get('executed_amount') or 0) > 0 else ''}"
-            f"{' (' + str(r.get('live_rivals_seen')) + ' riv)' if r.get('live_rivals_seen') else ''}"
-            for r in (pre_close_outcomes_today or [])
-        )
+        def _fmt_pre_close_fact(r: Dict[str, Any]) -> str:
+            st = str(r.get("status") or "").upper()
+            nm = str(r.get("nombre") or "")
+            amt_i = int(r.get("executed_amount") or 0)
+            riv_s = f", rivales vistos={r.get('live_rivals_seen')}" if r.get("live_rivals_seen") else ""
+            if st == "WON":
+                return f"{nm}: FICHAJE GANADO ({_eur(amt_i)}{riv_s})"
+            if st == "OUTBID":
+                w_nm = str(r.get("winner_name") or "").strip()
+                w_amt = int(r.get("winning_amount") or 0)
+                if w_nm and w_amt > 0:
+                    return f"{nm}: PUJA PERDIDA (pujamos {_eur(amt_i)}, ganó {w_nm} por {_eur(w_amt)}{riv_s})"
+                return f"{nm}: PUJA PERDIDA (pujamos {_eur(amt_i)}, superada por rival{riv_s})"
+            if st == "EXECUTED":
+                return f"{nm}: PUJA ENVIADA PENDIENTE DE RESOLUCIÓN ({_eur(amt_i)}{riv_s})"
+            return f"{nm}: NO PUJADA [{st}] ({str(r.get('execution_detail') or '').strip()})"
+
+        pre_close_str = ", ".join(_fmt_pre_close_fact(r) for r in (pre_close_outcomes_today or []))
 
         eff_max_bid = int((rival_negotiations or {}).get("effective_available_max_bid", ctx.get("available_max_bid", 0)) or 0)
         facts: Dict[str, Any] = {

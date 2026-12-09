@@ -38,7 +38,7 @@ on:
         default: '180'
 
 concurrency:
-  group: fantasy-champion-biwenger
+  group: fantasy-champion-sniper-pre-close
   cancel-in-progress: false
 
 permissions:
@@ -47,7 +47,7 @@ permissions:
 jobs:
   pre-market-close-sniper:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 90
 
     env:
       PYTHONUNBUFFERED: "1"
@@ -71,7 +71,7 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID || vars.TELEGRAM_ALLOWED_CHAT_ID }}
       AUTOPILOT_MODE: ${{ github.event.inputs.autopilot_mode || vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
-      LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'false' }}
+      LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'auto' }}
       PRE_CLOSE_LEAD_SECONDS: ${{ github.event.inputs.lead_seconds || vars.PRE_CLOSE_LEAD_SECONDS || '180' }}
       PRE_CLOSE_NOTIFY_CHANNEL: ${{ vars.PRE_CLOSE_NOTIFY_CHANNEL || 'SILENT_ON_OK' }}
       FORCE_RUN: ${{ github.event.inputs.force || 'false' }}

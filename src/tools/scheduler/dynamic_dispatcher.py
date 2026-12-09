@@ -21,12 +21,13 @@ Solves the problem that LaLiga matchdays do NOT always start on Friday at 21:00
 import argparse
 import datetime
 import re
+import time
 from typing import Dict, Any, Optional, List
 import pandas as pd
 
-from src.config import StrategySettings, GoogleSheetsConfig
+from src.config import StrategySettings, GeneralSettings, GoogleSheetsConfig
 from src.tools.strategy_engine.league_rules import LeagueRulesEngine
-from src.tools.strategy_engine.strategy_memory import StrategyMemoryLedger
+from src.tools.strategy_engine.strategy_memory import StrategyMemoryLedger, _now_local
 from src.tools.backtester.causal_clock import StrictCausalDataView
 
 
@@ -81,10 +82,29 @@ class DynamicRoundDispatcher:
         for did in to_approve_ids:
             msg_html = bot._cmd_aprobar(did)
             clean_msg = re.sub(r"<[^>]+>", "", msg_html)
-            print(f"⚡ {clean_msg}")
-            results.append({"decision_id": did, "action": "APPROVE", "result": clean_msg})
+            # Break infinite 20-30m retry loop if approval execution failed while row still says APROBAR/PENDING
+            cur_dec = self.memory.get_decision_by_id(did)
+            cur_st = str((cur_dec or {}).get("status") or "").strip().upper()
+            is_failed = clean_msg.lstrip().startswith(("❌", "⚠️")) or cur_st in (
+                "APROBAR", "APPROVE", "APPROVED", "SI", "SÍ", "PENDING", "FAILED_EXECUTION",
+            )
+            if is_failed and cur_st in ("APROBAR", "APPROVE", "APPROVED", "SI", "SÍ", "PENDING"):
+                self.memory.resolve_pending_decision(did, "FAILED_EXECUTION")
+                cur_st = "FAILED_EXECUTION"
+            icon_log = "❌" if is_failed else "⚡"
+            print(f"{icon_log} {clean_msg}")
+            results.append({
+                "decision_id": did,
+                "action": "APPROVE",
+                "status": "FAILED_EXECUTION" if is_failed else "EXECUTED",
+                "result": clean_msg,
+            })
             if notify:
-                subj = f"✅ Orden SEMI_AUTO procesada [{did}] — Fantasy Champion v3"
+                subj = (
+                    f"❌ Error procesando orden SEMI_AUTO [{did}] — Fantasy Champion v3"
+                    if is_failed
+                    else f"✅ Orden SEMI_AUTO procesada [{did}] — Fantasy Champion v3"
+                )
                 notifier.send_email(
                     subject=subj,
                     html_body=f"<div style='font-family:sans-serif;padding:16px;'><h3>{subj}</h3><p>{msg_html}</p></div>",
@@ -94,10 +114,45 @@ class DynamicRoundDispatcher:
 
         return results
 
+    @staticmethod
+    def _build_round_event_key(
+        df_calendar: Optional[pd.DataFrame],
+        jornada_num: int,
+        trigger: str,
+        next_kickoff_ts: Optional[pd.Timestamp] = None,
+    ) -> str:
+        """
+        Builds canonical `Eventos_Jornada` key:
+          - Standard single-cluster round: `J{jn}_{trigger}` (100% backwards-compatible).
+          - Split multi-month round (e.g. Supercopa J23 with games in Dec & Feb, span >= 14d):
+            `J{jn}_{YYYYMMDD}_{trigger}` so December's early games NEVER block February's main games!
+        """
+        base_key = f"J{int(jornada_num)}_{trigger}"
+        if trigger == "POST_ROUND_SETTLEMENT" or next_kickoff_ts is None or df_calendar is None or df_calendar.empty:
+            return base_key
+        try:
+            cal = df_calendar.copy()
+            if "jornada_num" in cal.columns:
+                j_ser = pd.to_numeric(cal["jornada_num"], errors="coerce")
+            elif "jornada" in cal.columns:
+                j_ser = pd.to_numeric(cal["jornada"].astype(str).str.extract(r"(\d+)")[0], errors="coerce")
+            else:
+                return base_key
+            sub = cal[j_ser == int(jornada_num)]
+            if len(sub) < 2 or "fecha_hora" not in sub.columns:
+                return base_key
+            dts = pd.to_datetime(sub["fecha_hora"].astype(str).str[:19], errors="coerce").dropna()
+            if len(dts) >= 2 and (dts.max() - dts.min()).total_seconds() >= 14 * 86400:
+                ko_str = pd.Timestamp(next_kickoff_ts).strftime("%Y%m%d")
+                return f"J{int(jornada_num)}_{ko_str}_{trigger}"
+        except Exception:
+            pass
+        return base_key
+
     def _ensure_full_warehouse_ready(self) -> None:
         """Hydrates full Google Sheets tables only when a tactical Autopilot cycle is actually about to execute."""
         view = StrictCausalDataView(db_path=self.db_path)
-        today_iso = datetime.date.today().isoformat()
+        today_iso = _now_local().date().isoformat()
         if GoogleSheetsConfig.ENABLED and (not view.all_dates or view.all_dates[-1] < today_iso):
             try:
                 from src.tools.data_extraction.sync_local import sync_sheets_to_local
@@ -181,7 +236,21 @@ class DynamicRoundDispatcher:
                         fallback_unfired.append(j_i)
                 if recent_unfired:
                     recent_unfired.sort(key=lambda x: x[0], reverse=True)
-                    settled_jn = int(recent_unfired[0][1])
+                    cand_ts, cand_j = recent_unfired[0]
+                    # Avoid redundant POST_ROUND_SETTLEMENT if today's MORNING_FULL already ran AFTER payout!
+                    morning_ev = self.memory.get_round_event(f"{ref_now.strftime('%Y-%m-%d')}_MORNING_FULL")
+                    skip_redundant = False
+                    if morning_ev is not None:
+                        m_exec = pd.to_datetime(morning_ev.get("executed_at"), errors="coerce")
+                        if pd.notna(m_exec):
+                            if m_exec.tzinfo is not None:
+                                m_exec = m_exec.tz_convert("Europe/Madrid").tz_localize(None)
+                            if m_exec >= cand_ts:
+                                skip_redundant = True
+                        elif cand_ts.date() < ref_now.date():
+                            skip_redundant = True
+                    if not skip_redundant:
+                        settled_jn = int(cand_j)
                 elif fallback_unfired:
                     settled_jn = max(fallback_unfired)
         except Exception:
@@ -203,13 +272,16 @@ class DynamicRoundDispatcher:
         if not chosen_trigger:
             if not phase.is_schedule_placeholder:
                 if phase.in_final_lineup_guard_window:
-                    if not self.memory.has_round_event_fired(f"J{jn}_FINAL_LINEUP_GUARD"):
+                    k_fl = self._build_round_event_key(view.df_calendar, jn, "FINAL_LINEUP_GUARD", phase.next_kickoff_ts)
+                    if not self.memory.has_round_event_fired(k_fl):
                         chosen_trigger = "FINAL_LINEUP_GUARD"
                 elif phase.in_pre_kickoff_solvency_window:
-                    if not self.memory.has_round_event_fired(f"J{jn}_PRE_KICKOFF_SOLVENCY"):
+                    k_ps = self._build_round_event_key(view.df_calendar, jn, "PRE_KICKOFF_SOLVENCY", phase.next_kickoff_ts)
+                    if not self.memory.has_round_event_fired(k_ps):
                         chosen_trigger = "PRE_KICKOFF_SOLVENCY"
                 elif phase.in_pre_clause_lock_window and timing_mode in ("PRE_LOCK_SURGICAL", "HYBRID", "IMMEDIATE"):
-                    if not self.memory.has_round_event_fired(f"J{jn}_PRE_CLAUSE_LOCK"):
+                    k_pc = self._build_round_event_key(view.df_calendar, jn, "PRE_CLAUSE_LOCK", phase.next_kickoff_ts)
+                    if not self.memory.has_round_event_fired(k_pc):
                         chosen_trigger = "PRE_CLAUSE_LOCK"
             if not chosen_trigger and settled_jn >= 1 and phase.active_in_progress_jornada is None:
                 if not self.memory.has_round_event_fired(f"J{settled_jn}_POST_ROUND_SETTLEMENT"):
@@ -230,9 +302,18 @@ class DynamicRoundDispatcher:
                 "reason": "Outside tactical windows or already executed for this round.",
             }
 
-        event_key = f"J{chosen_jn}_{chosen_trigger}"
+        event_key = self._build_round_event_key(view.df_calendar, chosen_jn, chosen_trigger, phase.next_kickoff_ts)
         eff_mode = mode or StrategySettings.AUTOPILOT_MODE
         print(f"⚡ Ventana táctica activa detectada: {event_key} (Kickoff J{jn}: {phase.next_kickoff_ts}) -> Disparando Autopilot ({eff_mode})...")
+
+        # Surgical pre-clause precision wait: inside the final 45 minutes before the 48h clause lock,
+        # sleep cleanly until T_clause_lock - 120s so offensive clauses execute right before lockout (zero retaliation margin).
+        if chosen_trigger == "PRE_CLAUSE_LOCK" and eff_mode != "DRY_RUN" and not GeneralSettings.DRY_RUN and force_phase is None:
+            sec_to_lock = float(phase.hours_to_clause_lock) * 3600.0
+            if 150.0 < sec_to_lock <= 2700.0:
+                wait_s = sec_to_lock - 120.0
+                print(f"⏳ Precisión PRE_CLAUSE_LOCK: esperando {wait_s:.0f}s hasta T_cierre - 120s para evitar represalias...")
+                time.sleep(wait_s)
 
         self._ensure_full_warehouse_ready()
 
@@ -245,7 +326,7 @@ class DynamicRoundDispatcher:
         )
         summary = runner.execute_cycle(generate_briefing=True, send_notifications=notify)
 
-        if chosen_trigger != "MORNING_FULL":
+        if chosen_trigger != "MORNING_FULL" and not runner.dry_run and eff_mode != "DRY_RUN" and not GeneralSettings.DRY_RUN:
             self.memory.mark_round_event_fired(
                 event_key=event_key,
                 jornada_num=chosen_jn,
@@ -281,7 +362,7 @@ def main():
 
     dispatcher = DynamicRoundDispatcher()
     if args.check_morning_done:
-        today_key = f"{datetime.date.today().isoformat()}_MORNING_FULL"
+        today_key = f"{_now_local().date().isoformat()}_MORNING_FULL"
         if dispatcher.memory.has_round_event_fired(today_key):
             print("ALREADY_DONE")
         else:

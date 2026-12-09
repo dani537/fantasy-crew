@@ -780,6 +780,18 @@ def extract_rounds_matches_reports_and_lineups(
                 if (grp_m["estado_jornada"] == "finished").all() and r_id_int in rep_rids and r_id_int in lin_rids:
                     cached_finished_rids.add(r_id_int)
 
+    verified_prev_reports: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    if not df_prev_reports.empty and "match_id" in df_prev_reports.columns and "player_id" in df_prev_reports.columns:
+        for rec in df_prev_reports.to_dict(orient="records"):
+            m_k = _safe_int(rec.get("match_id"), 0)
+            p_k = _safe_int(rec.get("player_id"), 0)
+            if m_k <= 0 or p_k <= 0:
+                continue
+            has_sofa = str(rec.get("nota_sofascore", "") or "").strip() not in ("", "nan", "None")
+            has_pts_sofa = str(rec.get("puntos_sofascore", "") or "").strip() not in ("", "nan", "None")
+            if has_sofa or has_pts_sofa:
+                verified_prev_reports[(m_k, p_k)] = rec
+
     matches_rows: List[Dict[str, Any]] = []
     player_reports_rows: List[Dict[str, Any]] = []
     lineups_rows: List[Dict[str, Any]] = []
@@ -916,6 +928,10 @@ def extract_rounds_matches_reports_and_lineups(
                 "mvp_partido_nombre": match_mvp_name,
             })
 
+            # Skip unfinished / preview matches so future fixtures (e.g. unplayed J16) never pollute Rendimiento_Jornadas
+            if g_status != "finished" or h_score is None or a_score is None:
+                continue
+
             for is_home_side, side_obj, team_name, rival_name, opp_score in (
                 (True, home, h_name, a_name, a_score),
                 (False, away, a_name, h_name, h_score),
@@ -931,7 +947,8 @@ def extract_rounds_matches_reports_and_lineups(
                     bd_info = _parse_report_breakdown(rep)
                     events = rep.get("events", []) or []
                     sub_in_min = next((e.get("metadata") for e in events if e.get("type") == 5), None)
-                    sub_out_min = next((e.get("metadata") for e in events if e.get("type") == 6), None)
+                    # Biwenger encodes starting-player substitution off as type=4 (and occasionally type=6)
+                    sub_out_min = next((e.get("metadata") for e in events if e.get("type") in (4, 6)), None)
 
                     if sub_in_min is not None and sub_out_min is not None:
                         mins_played = max(1, int(sub_out_min) - int(sub_in_min))
@@ -960,7 +977,7 @@ def extract_rounds_matches_reports_and_lineups(
                     pos_code = int(p_obj.get("position") or raw_players.get(str(pid), {}).get("position", 0) or 0)
                     res_str = f"{h_score}-{a_score}" if (h_score is not None and a_score is not None) else ""
 
-                    player_reports_rows.append({
+                    row_out = {
                         "round_id": r_id,
                         "jornada_num": j_num,
                         "jornada": r_name,
@@ -994,7 +1011,23 @@ def extract_rounds_matches_reports_and_lineups(
                         "es_rentable": "SÍ" if rep.get("profitable") else "NO",
                         "en_once_ideal": "SÍ" if pid in ideal_pids else "NO",
                         "propietario_en_jornada": owner_at_match,
-                    })
+                    }
+
+                    # Never overwrite verified uncorrupted /players/la-liga/{pid} stats with obfuscated /rounds/ points
+                    prev_verified = verified_prev_reports.get((m_id, pid))
+                    if prev_verified:
+                        for keep_col in (
+                            "es_titular", "minuto_entrada", "minuto_salida", "minutos_jugados",
+                            "goles", "asistencias", "amarillas", "rojas", "porteria_cero",
+                            "picas_as", "nota_sofascore", "puntos_biwenger", "puntos_picas",
+                            "puntos_sofascore", "precio_en_jornada",
+                        ):
+                            val_keep = prev_verified.get(keep_col)
+                            if val_keep is not None and str(val_keep).strip() not in ("", "nan", "None"):
+                                row_out[keep_col] = val_keep
+                        round_pts_map[r_id][pid] = _safe_int(row_out["puntos_biwenger"], pts_biw)
+
+                    player_reports_rows.append(row_out)
 
         if r_status in ("finished", "active"):
             try:

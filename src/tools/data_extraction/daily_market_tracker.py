@@ -25,9 +25,11 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[3])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+import re
 import json
 import time
 import random
+import argparse
 import datetime
 import requests
 import numpy as np
@@ -35,7 +37,7 @@ import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
 
-from src.config import GoogleSheetsConfig
+from src.config import GeneralSettings, GoogleSheetsConfig, resolve_active_user_identity
 
 POSITION_MAP = {1: "Portero", 2: "Defensa", 3: "Centrocampista", 4: "Delantero"}
 DEFAULT_SPREADSHEET_ID = ""
@@ -556,6 +558,20 @@ def run_daily_market_capture(max_deep_enrich: int = None):
         from src.tools.data_extraction.warehouse import BiwengerWarehouse
         wh = BiwengerWarehouse()
         wh.upsert_table("Historico_Continuo", df_today, pk_cols=["fecha", "player_id"])
+        # Zero-extra-API-call sync of uncorrupted Rendimiento_Jornadas directly from details_map!
+        try:
+            active_ident = resolve_active_user_identity()
+            score_id_eff = int(active_ident.get("score_id") or GeneralSettings.SCORE_TYPE or 5)
+            sync_uncorrupted_reports_from_details(
+                details_map=details_map,
+                raw_players=raw_players,
+                team_map=team_map,
+                score_id=score_id_eff,
+                warehouse=wh,
+                sync_sheets=GoogleSheetsConfig.ENABLED,
+            )
+        except Exception as e_rep:
+            print(f"⚠️ Warning syncing uncorrupted Rendimiento_Jornadas from details_map: {e_rep}")
     except Exception as e_wh:
         print(f"⚠️ Warning updating SQLite warehouse Historico_Continuo: {e_wh}")
 
@@ -597,5 +613,426 @@ def run_daily_market_capture(max_deep_enrich: int = None):
     print(f"⏱️ Proceso completado con éxito en {time.time() - t0:.2f} segundos.")
     return True
 
+RENDIMIENTO_COLS = [
+    "round_id", "jornada_num", "jornada", "part", "match_id", "fecha_partido",
+    "player_id", "nombre", "posicion", "equipo", "rival", "condicion", "resultado",
+    "es_titular", "minuto_entrada", "minuto_salida", "minutos_jugados",
+    "goles", "asistencias", "amarillas", "rojas", "porteria_cero",
+    "picas_as", "nota_sofascore", "puntos_biwenger", "puntos_picas", "puntos_sofascore",
+    "precio_en_jornada", "es_mvp_partido", "es_mvp_jornada", "es_rentable",
+    "en_once_ideal", "propietario_en_jornada",
+]
+
+
+def _safe_int_val(v, default=0):
+    if v is None or v == "":
+        return default
+    if isinstance(v, bool):
+        return 1 if v else 0
+    try:
+        f = float(str(v).strip().replace(",", "."))
+        if np.isnan(f) or np.isinf(f):
+            return default
+        return int(round(f))
+    except Exception:
+        return default
+
+
+def sync_uncorrupted_reports_from_details(
+    details_map: dict,
+    raw_players: dict,
+    team_map: dict,
+    score_id: int = 5,
+    warehouse=None,
+    sync_sheets: bool = True,
+) -> pd.DataFrame:
+    """
+    Rebuilds / upgrades `Rendimiento_Jornadas` directly from `/api/v2/players/la-liga/{pid}`
+    `reports[]` payloads — which are 100% deterministic and free from Biwenger's `/rounds/`
+    anti-scraping ±1..±4 point noise, include exact `minutesPlayed`, `picas` (100% coverage),
+    and `sofascore` (99.3% coverage), and purge any unplayed/future fixture rows (e.g. J16).
+    """
+    if warehouse is None:
+        from src.tools.data_extraction.warehouse import BiwengerWarehouse
+        warehouse = BiwengerWarehouse()
+
+    df_existing = warehouse.read_table("Rendimiento_Jornadas", fallback_sheets=False)
+    df_cal = warehouse.read_table("Partidos_Calendario", fallback_sheets=False)
+
+    # Index calendar metadata by match_id (for exact round_id / part / finished status)
+    cal_by_mid = {}
+    unfinished_mids = set()
+    if df_cal is not None and not df_cal.empty and "match_id" in df_cal.columns:
+        for rec in df_cal.to_dict(orient="records"):
+            mid = _safe_int_val(rec.get("match_id"), 0)
+            if mid <= 0:
+                continue
+            cal_by_mid[mid] = rec
+            st = str(rec.get("estado_partido", "") or "").strip().lower()
+            if st and st != "finished":
+                unfinished_mids.add(mid)
+
+    # Index existing Rendimiento_Jornadas by (match_id, player_id) to preserve league-context metadata
+    existing_by_pk = {}
+    if df_existing is not None and not df_existing.empty and "match_id" in df_existing.columns and "player_id" in df_existing.columns:
+        for rec in df_existing.to_dict(orient="records"):
+            mid = _safe_int_val(rec.get("match_id"), 0)
+            pid = _safe_int_val(rec.get("player_id"), 0)
+            if mid > 0 and pid > 0:
+                existing_by_pk[(mid, pid)] = rec
+
+    score_key = str(int(score_id))
+    valid_team_ids = {int(k) for k in (team_map or {}).keys() if str(k).isdigit()}
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    cutoff_future = now_utc + datetime.timedelta(hours=1)
+
+    upgraded_by_pk = {}
+    for raw_pid, p_detail in (details_map or {}).items():
+        if not isinstance(p_detail, dict):
+            continue
+        pid = _safe_int_val(raw_pid, 0)
+        if pid <= 0:
+            continue
+        reports = p_detail.get("reports") or []
+        if not isinstance(reports, list) or not reports:
+            continue
+
+        p_base = (raw_players or {}).get(str(pid), {}) if isinstance(raw_players, dict) else {}
+        p_name = str(p_base.get("name") or p_detail.get("name") or "").strip()
+        pos_code = _safe_int_val(p_base.get("position"), 0)
+        pos_label = POSITION_MAP.get(pos_code, "")
+
+        for rep in reports:
+            if not isinstance(rep, dict):
+                continue
+            m_obj = rep.get("match") or {}
+            if not isinstance(m_obj, dict):
+                continue
+            m_status = str(m_obj.get("status", "") or "").strip().lower()
+            if m_status != "finished":
+                continue
+
+            m_id = _safe_int_val(m_obj.get("id"), 0)
+            if m_id <= 0:
+                continue
+
+            home = m_obj.get("home") or {}
+            away = m_obj.get("away") or {}
+            h_score = home.get("score")
+            a_score = away.get("score")
+            if h_score is None or a_score is None:
+                continue
+
+            h_id = _safe_int_val(home.get("id"), 0)
+            a_id = _safe_int_val(away.get("id"), 0)
+            # Filter strictly to current LaLiga competition matches
+            if valid_team_ids and (h_id not in valid_team_ids and a_id not in valid_team_ids):
+                continue
+
+            m_ts = m_obj.get("date")
+            if m_ts:
+                m_dt = datetime.datetime.fromtimestamp(float(m_ts), tz=datetime.timezone.utc)
+                if m_dt > cutoff_future:
+                    continue
+                m_dt_str = m_dt.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                m_dt_str = ""
+
+            pts_dict = rep.get("points") if isinstance(rep.get("points"), dict) else {}
+            raw_stats = rep.get("rawStats") if isinstance(rep.get("rawStats"), dict) else {}
+
+            pts_biw = pts_dict.get(score_key)
+            if pts_biw is None:
+                pts_biw = raw_stats.get(f"score{score_key}")
+            if pts_biw is None:
+                continue
+            pts_biw_i = _safe_int_val(pts_biw, 0)
+
+            pts_picas = pts_dict.get("1", raw_stats.get("score1", ""))
+            pts_sofa = pts_dict.get("2", raw_stats.get("score2", ""))
+
+            picas_val = raw_stats.get("picas", "")
+            if picas_val is None:
+                picas_val = ""
+            sofa_val = raw_stats.get("sofascore", "")
+            if sofa_val is None:
+                sofa_val = ""
+
+            events = rep.get("events") if isinstance(rep.get("events"), list) else []
+            sub_in_min = next((e.get("metadata") for e in events if isinstance(e, dict) and e.get("type") == 5), None)
+            sub_out_min = next((e.get("metadata") for e in events if isinstance(e, dict) and e.get("type") in (4, 6)), None)
+
+            mins_raw = raw_stats.get("minutesPlayed")
+            if mins_raw is not None:
+                mins_played = max(0, _safe_int_val(mins_raw, 0))
+            elif sub_in_min is not None and sub_out_min is not None:
+                mins_played = max(1, _safe_int_val(sub_out_min) - _safe_int_val(sub_in_min))
+            elif sub_in_min is not None:
+                mins_played = max(1, 90 - _safe_int_val(sub_in_min))
+            elif sub_out_min is not None:
+                mins_played = max(1, _safe_int_val(sub_out_min))
+            else:
+                mins_played = 90
+
+            if sub_in_min is not None:
+                es_titular = "NO"
+            else:
+                es_titular = "SÍ" if mins_played > 0 else "NO"
+
+            is_home = bool(rep.get("home", raw_stats.get("home", False)))
+            h_name = str(home.get("name") or team_map.get(h_id, "")).strip()
+            a_name = str(away.get("name") or team_map.get(a_id, "")).strip()
+            team_name = h_name if is_home else a_name
+            rival_name = a_name if is_home else h_name
+            opp_score = _safe_int_val(a_score if is_home else h_score, 0)
+
+            ev_goals = sum(1 for e in events if isinstance(e, dict) and e.get("type") in (1, 2))
+            ev_assists = sum(1 for e in events if isinstance(e, dict) and e.get("type") == 3)
+            ev_yellows = sum(1 for e in events if isinstance(e, dict) and e.get("type") == 7)
+            ev_reds = sum(1 for e in events if isinstance(e, dict) and e.get("type") in (8, 9))
+
+            goals = max(ev_goals, _safe_int_val(raw_stats.get("goals"), 0))
+            assists = max(ev_assists, _safe_int_val(raw_stats.get("assists"), 0))
+            yellows = max(ev_yellows, _safe_int_val(raw_stats.get("yellowCard"), 0))
+            reds = max(ev_reds, _safe_int_val(raw_stats.get("redCard"), 0))
+
+            cs_raw = raw_stats.get("cleanSheet")
+            clean_sheet = "SÍ" if (cs_raw is True or (cs_raw is None and opp_score == 0 and mins_played >= 60)) else "NO"
+
+            rd_obj = m_obj.get("round") if isinstance(m_obj.get("round"), dict) else {}
+            cal_rec = cal_by_mid.get(m_id, {})
+            prev_rec = existing_by_pk.get((m_id, pid), {})
+
+            r_id = _safe_int_val(cal_rec.get("round_id") or prev_rec.get("round_id") or rd_obj.get("id"), 0)
+            r_name = str(cal_rec.get("jornada") or prev_rec.get("jornada") or rd_obj.get("name") or "").strip()
+            m_jnum = re.search(r"(\d+)", r_name)
+            j_num = _safe_int_val(
+                cal_rec.get("jornada_num") or prev_rec.get("jornada_num") or raw_stats.get("roundPhase") or (m_jnum.group(1) if m_jnum else 0),
+                0,
+            )
+            r_part = _safe_int_val(cal_rec.get("part") or prev_rec.get("part"), 1)
+            price_j = _safe_int_val(raw_stats.get("price") or prev_rec.get("precio_en_jornada") or p_base.get("price"), 0)
+
+            upgraded_by_pk[(m_id, pid)] = {
+                "round_id": r_id,
+                "jornada_num": j_num,
+                "jornada": r_name or (f"Jornada {j_num}" if j_num else ""),
+                "part": r_part,
+                "match_id": m_id,
+                "fecha_partido": m_dt_str or str(prev_rec.get("fecha_partido") or ""),
+                "player_id": pid,
+                "nombre": p_name or str(prev_rec.get("nombre") or ""),
+                "posicion": pos_label or str(prev_rec.get("posicion") or ""),
+                "equipo": team_name or str(prev_rec.get("equipo") or ""),
+                "rival": rival_name or str(prev_rec.get("rival") or ""),
+                "condicion": "LOCAL" if is_home else "VISITANTE",
+                "resultado": f"{_safe_int_val(h_score)}-{_safe_int_val(a_score)}",
+                "es_titular": es_titular,
+                "minuto_entrada": sub_in_min if sub_in_min is not None else "",
+                "minuto_salida": sub_out_min if sub_out_min is not None else "",
+                "minutos_jugados": mins_played,
+                "goles": goals,
+                "asistencias": assists,
+                "amarillas": yellows,
+                "rojas": reds,
+                "porteria_cero": clean_sheet,
+                "picas_as": picas_val,
+                "nota_sofascore": sofa_val,
+                "puntos_biwenger": pts_biw_i,
+                "puntos_picas": _safe_int_val(pts_picas, "") if pts_picas != "" else "",
+                "puntos_sofascore": _safe_int_val(pts_sofa, "") if pts_sofa != "" else "",
+                "precio_en_jornada": price_j,
+                "es_mvp_partido": str(prev_rec.get("es_mvp_partido") or ("SÍ" if rep.get("star") else "NO")),
+                "es_mvp_jornada": str(prev_rec.get("es_mvp_jornada") or "NO"),
+                "es_rentable": str(prev_rec.get("es_rentable") or ("SÍ" if rep.get("profitable") else "NO")),
+                "en_once_ideal": str(prev_rec.get("en_once_ideal") or "NO"),
+                "propietario_en_jornada": str(prev_rec.get("propietario_en_jornada") or "Libre"),
+            }
+
+    if not upgraded_by_pk and not existing_by_pk:
+        return pd.DataFrame(columns=RENDIMIENTO_COLS)
+
+    # Merge existing finished rows (keeping untouched players) + all upgraded clean rows, purging unfinished/future ghost rows
+    merged_rows = {}
+    purged_unfinished = 0
+    for pk, rec in existing_by_pk.items():
+        mid = pk[0]
+        if mid in unfinished_mids:
+            purged_unfinished += 1
+            continue
+        f_str = str(rec.get("fecha_partido", "") or "").strip()
+        if f_str:
+            try:
+                f_dt = pd.to_datetime(f_str, utc=True, errors="coerce")
+                if pd.notna(f_dt) and f_dt > pd.Timestamp(cutoff_future):
+                    purged_unfinished += 1
+                    continue
+            except Exception:
+                pass
+        res_s = str(rec.get("resultado", "") or "").strip()
+        if not res_s and _safe_int_val(rec.get("puntos_biwenger"), 0) == 0 and str(rec.get("nota_sofascore", "") or "").strip() in ("", "nan", "None"):
+            purged_unfinished += 1
+            continue
+        merged_rows[pk] = rec
+
+    for pk, clean_rec in upgraded_by_pk.items():
+        merged_rows[pk] = clean_rec
+
+    df_final = pd.DataFrame(list(merged_rows.values()))
+    for col in RENDIMIENTO_COLS:
+        if col not in df_final.columns:
+            df_final[col] = ""
+    df_final = df_final[RENDIMIENTO_COLS]
+
+    df_saved = warehouse.upsert_table(
+        "Rendimiento_Jornadas",
+        df_final,
+        pk_cols=["match_id", "player_id"],
+        sort_cols=["jornada_num", "fecha_partido", "match_id", "player_id"],
+        replace_all=True,
+    )
+    print(
+        f"✅ Rendimiento_Jornadas saneado desde /players/la-liga/{{pid}}: "
+        f"{len(upgraded_by_pk):,} actuaciones exactas (0 ruido), "
+        f"{purged_unfinished} filas futuras/no-jugadas purgadas, total={len(df_saved):,}."
+    )
+
+    if sync_sheets and GoogleSheetsConfig.ENABLED:
+        try:
+            warehouse.sync_dataframe_to_sheet("Rendimiento_Jornadas", df_saved)
+        except Exception as e_sh:
+            print(f"⚠️ No se pudo sincronizar Rendimiento_Jornadas en Google Sheets: {e_sh}")
+
+    return df_saved
+
+
+def repair_rendimiento_jornadas_retroactive(
+    sync_sheets: bool = True,
+    max_fetch: int = None,
+    use_existing_cache: bool = True,
+    stop_on_quota: bool = True,
+    cache_only: bool = False,
+) -> pd.DataFrame:
+    """
+    One-shot retroactive repair of `Rendimiento_Jornadas` (J1..current) using the
+    public Biwenger CDN `/api/v2/players/la-liga/{pid}` endpoint (zero anti-scraping noise,
+    zero private user quota consumed). Saves checkpoints to `players_deep_cache.json`.
+    """
+    t0 = time.time()
+    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    active_ident = resolve_active_user_identity()
+    score_id_eff = int(active_ident.get("score_id") or GeneralSettings.SCORE_TYPE or 5)
+
+    print(f"🛠️ Iniciando saneamiento retroactivo de Rendimiento_Jornadas (score={score_id_eff})...")
+    comp_url = f"https://cf.biwenger.com/api/v2/competitions/la-liga/data?lang=es&score={score_id_eff}"
+    r_comp = requests.get(comp_url, headers=get_headers(), timeout=20)
+    r_comp.raise_for_status()
+    comp_data = r_comp.json().get("data", {})
+    raw_players = comp_data.get("players", {}) or {}
+    teams_data = comp_data.get("teams", {}) or {}
+    team_map = {int(tid): tinfo.get("name", f"Team {tid}") for tid, tinfo in teams_data.items() if str(tid).isdigit()}
+
+    # Only players with >= 1 match played have reports
+    active_pids = [
+        int(pid_s) for pid_s, pobj in raw_players.items()
+        if str(pid_s).isdigit()
+        and ((pobj.get("playedHome", 0) or 0) + (pobj.get("playedAway", 0) or 0) > 0 or (pobj.get("points", 0) or 0) != 0)
+    ]
+    active_pids.sort(key=lambda pid: int(raw_players[str(pid)].get("price", 0) or 0), reverse=True)
+    if max_fetch:
+        active_pids = active_pids[:int(max_fetch)]
+
+    deep_cache_path = "./data/raw/players_deep_cache.json"
+    details_map = {}
+    if use_existing_cache and os.path.exists(deep_cache_path):
+        try:
+            with open(deep_cache_path, "r", encoding="utf-8") as fc:
+                cached = json.load(fc)
+            if cached.get("date") == today_str and isinstance(cached.get("players"), dict):
+                details_map = {int(k): v for k, v in cached["players"].items() if str(k).isdigit()}
+                print(f"⚡ Reutilizados {len(details_map)} jugadores desde players_deep_cache.json ({today_str}).")
+        except Exception:
+            details_map = {}
+
+    missing = [] if cache_only else [pid for pid in active_pids if pid not in details_map]
+    print(f"📡 Descargando reports exactos del CDN para {len(missing)}/{len(active_pids)} jugadores activos (en caché: {len(details_map)})...")
+
+    quota_hit = False
+    for idx, pid in enumerate(missing, 1):
+        if quota_hit:
+            break
+        url = f"https://cf.biwenger.com/api/v2/players/la-liga/{pid}?lang=es&score={score_id_eff}&fields=id,name,birthday,country,analysis,prices,reports,seasons"
+        for attempt in range(4):
+            time.sleep(random.uniform(0.05, 0.12))
+            try:
+                r = requests.get(url, headers=get_headers(), timeout=12)
+                if r.status_code == 200:
+                    details_map[pid] = r.json().get("data", {}) or {}
+                    break
+                elif r.status_code == 404:
+                    details_map[pid] = {}
+                    break
+                elif r.status_code == 429:
+                    reset_str = r.headers.get("x-rate-limit-reset", "")
+                    now_ts = time.time()
+                    if reset_str.isdigit():
+                        val = int(reset_str)
+                        wait_s = max(5.0, (val - now_ts + 3.0) if val > 1_000_000_000 else (float(val) + 3.0))
+                    else:
+                        wait_s = 30.0
+                    os.makedirs("./data/raw", exist_ok=True)
+                    with open(deep_cache_path, "w", encoding="utf-8") as fc:
+                        json.dump({"date": today_str, "players": {str(k): v for k, v in details_map.items()}}, fc)
+                    if stop_on_quota and wait_s > 90.0:
+                        reset_dt = datetime.datetime.fromtimestamp(now_ts + wait_s).strftime("%H:%M:%S")
+                        print(
+                            f"   ⚠️ Cuota horaria CDN alcanzada en {len(details_map)}/{len(active_pids)} (reset {reset_dt}). "
+                            "Aplicando saneamiento parcial inmediato con los jugadores ya descargados (re-ejecutar tras el reset para completar)."
+                        )
+                        quota_hit = True
+                        break
+                    print(f"   ⚠️ HTTP 429 en pid={pid} ({idx}/{len(missing)}). Guardando caché y esperando {wait_s:.0f}s...")
+                    time.sleep(wait_s)
+                else:
+                    time.sleep(1.0)
+            except Exception:
+                time.sleep(1.0)
+
+        if not quota_hit and (idx % 75 == 0 or idx == len(missing)):
+            os.makedirs("./data/raw", exist_ok=True)
+            with open(deep_cache_path, "w", encoding="utf-8") as fc:
+                json.dump({"date": today_str, "players": {str(k): v for k, v in details_map.items()}}, fc)
+            print(f"   Progreso repair CDN: {idx}/{len(missing)} ({time.time() - t0:.1f}s)")
+
+    from src.tools.data_extraction.warehouse import BiwengerWarehouse
+    wh = BiwengerWarehouse()
+    df_repaired = sync_uncorrupted_reports_from_details(
+        details_map=details_map,
+        raw_players=raw_players,
+        team_map=team_map,
+        score_id=score_id_eff,
+        warehouse=wh,
+        sync_sheets=sync_sheets,
+    )
+    print(f"🏁 Saneamiento retroactivo completado en {time.time() - t0:.1f}s ({len(df_repaired):,} filas).")
+    return df_repaired
+
+
 if __name__ == "__main__":
-    run_daily_market_capture()
+    parser = argparse.ArgumentParser(description="Biwenger Daily Market Tracker & Retroactive Report Sanitizer")
+    parser.add_argument("--repair-reports", action="store_true", help="Repara retroactivamente Rendimiento_Jornadas (J1..actual) desde /players/la-liga/{pid} sin ruido")
+    parser.add_argument("--no-sheets", action="store_true", help="Omitir sincronización con Google Sheets")
+    parser.add_argument("--max-fetch", type=int, default=None, help="Limitar nº de jugadores a consultar (debug)")
+    parser.add_argument("--cache-only", action="store_true", help="Aplicar saneamiento solo con players_deep_cache.json sin llamadas extra")
+    parser.add_argument("--wait-for-quota", action="store_true", help="Esperar al reseteo horario :00 UTC si se alcanza la cuota CDN de 200 req/h")
+    args = parser.parse_args()
+
+    if args.repair_reports:
+        repair_rendimiento_jornadas_retroactive(
+            sync_sheets=not args.no_sheets,
+            max_fetch=args.max_fetch,
+            stop_on_quota=not args.wait_for_quota,
+            cache_only=args.cache_only,
+        )
+    else:
+        run_daily_market_capture(max_deep_enrich=args.max_fetch)

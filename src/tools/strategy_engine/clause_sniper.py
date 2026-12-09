@@ -81,6 +81,7 @@ class ClauseSniper:
         top_rival_managers: Optional[Set[str]] = None,
         remaining_rounds: int = 26,
         macro_phase: Optional[str] = None,
+        points_weight_mult: float = 1.0,
     ) -> List[Dict[str, Any]]:
         """
         Returns ranked rival players whose release clause offers positive net alpha,
@@ -158,10 +159,11 @@ class ClauseSniper:
             xi_floor = float(my_current_xi_floor_by_pos.get(best_line, 3.5))
             delta_xp = max(0.0, xp_best - xi_floor)
 
-            # High-value / Tier-1 peaked stars frequently oscillate slightly (-10k..-45k/day) in Biwenger
-            # without losing XI point ceiling; only exclude heavy crashes or negative low-quality fluff.
-            rel_tick_tol = max(35_000.0, price * 0.0065)
-            is_elite_rebound = (xp_healthy >= 4.9 or avg_pts_raw >= 4.9) and subida >= -rel_tick_tol and efr_72h >= -(rel_tick_tol * 2.5)
+            # High-value / Group-B Top-60 stars frequently oscillate slightly (-10k..-55k/day) in Biwenger
+            # without losing XI point ceiling; allow mature elite scorers through while blocking falling non-elite fluff.
+            is_elite_scorer = (xp_healthy >= 5.2 or avg_pts_raw >= 5.2)
+            rel_tick_tol = max(55_000.0 if is_elite_scorer else 35_000.0, price * (0.0090 if is_elite_scorer else 0.0065))
+            is_elite_rebound = (xp_healthy >= 4.9 or avg_pts_raw >= 4.9) and subida >= -rel_tick_tol and efr_72h >= -(rel_tick_tol * 2.8)
             if (subida < 0 or efr_72h < 0) and not is_elite_rebound:
                 continue
 
@@ -188,15 +190,21 @@ class ClauseSniper:
             proj_12d_gain = float(efr_72h) * 2.85 + shock_wave_eur
             proj_12d_price = min(price + proj_12d_gain, price * 4.5 + 1_800_000.0)
 
-            is_scarce_anchor = (scarcity_tier in ("IRREPLACEABLE_FREE", "SCARCE") or xp_best >= 5.3) and p_start >= 0.78
-            is_tier1_superstar = (xp_healthy >= 6.2 or scarcity_tier == "IRREPLACEABLE_FREE" or price >= 12_000_000.0)
+            pts_wt = float(np.clip(points_weight_mult, 0.85, 1.40))
+            is_scarce_anchor = (scarcity_tier in ("IRREPLACEABLE_FREE", "SCARCE") or xp_best >= 5.2 or avg_pts_raw >= 5.2) and p_start >= 0.78
+            is_tier1_superstar = (xp_healthy >= 6.0 or avg_pts_raw >= 6.0 or scarcity_tier == "IRREPLACEABLE_FREE" or price >= 12_000_000.0)
             idle_boost = 1.0 + (idle_boost_raw if is_tier1_superstar else 0.55 * idle_boost_raw)
             if is_scarce_anchor:
-                horizon_matchdays = float(np.clip(0.55 * float(remaining_rounds), 9.5, 20.0))
-                eff_pt_val = max(pt_val_base, 88_000.0 if float(idle_cash_eur) >= 6_000_000.0 else 72_000.0)
+                # In depleted markets (95% Top-60 owned), value remaining-season XI points realistically
+                horizon_matchdays = float(np.clip(0.68 * float(remaining_rounds), 10.0, 20.0))
+                base_anchor_pt = (
+                    112_000.0 if float(idle_cash_eur) >= 10_000_000.0
+                    else (92_000.0 if float(idle_cash_eur) >= 6_000_000.0 else 75_000.0)
+                )
+                eff_pt_val = max(pt_val_base, base_anchor_pt) * pts_wt
             else:
                 horizon_matchdays = 8.0 if p_start >= 0.80 else (6.0 if p_start >= 0.70 else 3.5)
-                eff_pt_val = pt_val_base
+                eff_pt_val = pt_val_base * pts_wt
             xi_points_eur = delta_xp * horizon_matchdays * eff_pt_val * idle_boost if p_start >= 0.65 else 0.0
 
             strategic_bonus_eur = 0.0
@@ -221,13 +229,16 @@ class ClauseSniper:
                 and xi_floor >= 2.2
                 and clause_ratio > 1.50
             )
-            # Also block >1.65x clause overpays on sub-6.5M replaceable mid-tier starters unless 12d appreciation covers >=92% of clause
+            # Group D Trap Block (proven on 113 league clauses): NEVER destroy capital paying >1.65x (>5M€)
+            # for non-elite starters (<5.0 xP AND <5.0 avg pts, e.g. Suazo 6.84M @ 2.0x) unless 12d resale covers >=95%!
+            # Preserves Group A (<=5M breakouts) AND Group B (Top-60 >=5.0/J at fair <=1.95x ratio)!
             mid_tier_overpay_block = (
-                price < 6_500_000.0
-                and xp_healthy < 5.5
+                clause > 5_000_000.0
+                and xp_healthy < 5.0
+                and avg_pts_raw < 5.0
                 and scarcity_tier != "IRREPLACEABLE_FREE"
                 and clause_ratio > 1.65
-                and proj_12d_price < clause * 0.92
+                and proj_12d_price < clause * 0.95
             )
             overpay_blocked = abundant_overpay_block or gk_overpay_block or mid_tier_overpay_block
 
@@ -410,7 +421,12 @@ class ClauseSniper:
             clause = safe_num(raw_cl, 0.0) or float(compute_official_clause(price))
             efr_72h = float(efr_map.get(pid, subida * 2.4))
 
-            if xp_best < 5.6 * min(1.05, max(0.90, thresh_mult)) or p_start < 0.80 or subida < 70_000 * thresh_mult:
+            # Keep defensive shields ultra-selective: never waste cash shielding replaceable 5M€ assets
+            # (getting claused at 2.1x VM is free liquidity). Allow peaked Tier-1 superstars (>=10M, >=5.8 xP)
+            # to be shielded even when daily price movement has flattened (subida >= -20k/d).
+            is_peaked_tier1 = (xp_healthy >= 5.8 and p_start >= 0.85 and price >= 10_000_000.0)
+            min_subida_shield = -20_000.0 if is_peaked_tier1 else (70_000.0 * thresh_mult)
+            if xp_best < 5.6 * min(1.05, max(0.90, thresh_mult)) or p_start < 0.80 or subida < min_subida_shield:
                 continue
             if clause > max_rival_purchasing_power * 0.95:
                 continue

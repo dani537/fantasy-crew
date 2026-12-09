@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 SUPERVISOR_ENTRY_ID = "STRATEGIC_SUPERVISOR_STATE"
+MAX_FALLBACK_OVERRIDE_TTL_DAYS = 2  # 48h max TTL when LLM is unavailable or falls back
 
 DEFAULT_SUPERVISOR_STATE: Dict[str, Any] = {
     "last_review_date": "",
@@ -232,6 +233,38 @@ class LLMStrategicSupervisor:
 
         return False, "CACHED_POSTURE"
 
+    @staticmethod
+    def _is_stale_or_resolved_override(
+        prev_state: Dict[str, Any],
+        current_date: str,
+        core_inj_ids: List[int],
+        days_to_kickoff: int,
+        check_ttl: bool = False,
+    ) -> Tuple[bool, str]:
+        """
+        Detects when persisted strategic overrides have expired (>48h TTL on fallback/outage)
+        or their originating shock has resolved (injured core recovered / FIFA break ended).
+        """
+        last_trig = str(prev_state.get("last_trigger") or "").strip().upper()
+        last_date = str(prev_state.get("last_review_date") or "").strip()
+
+        if last_trig.startswith("KEY_INJURY_SHOCK") and not core_inj_ids:
+            return True, "INJURY_SHOCK_RESOLVED"
+        if last_trig == "INTERNATIONAL_BREAK" and int(days_to_kickoff) < 6:
+            return True, "INTERNATIONAL_BREAK_ENDED"
+
+        if check_ttl and last_date:
+            try:
+                days_since = (
+                    datetime.strptime(current_date[:10], "%Y-%m-%d")
+                    - datetime.strptime(last_date[:10], "%Y-%m-%d")
+                ).days
+                if days_since > MAX_FALLBACK_OVERRIDE_TTL_DAYS:
+                    return True, f"TTL_EXPIRED_{days_since}D"
+            except Exception:
+                pass
+        return False, ""
+
     def evaluate_or_reuse(
         self,
         current_date: str,
@@ -250,11 +283,20 @@ class LLMStrategicSupervisor:
         """
         Reuses persisted bounded overrides unless a strategic trigger fires; on trigger,
         queries `gemini-4-hydrogen` via `LLMClient` to produce calibrated bounded deltas.
+        Clears resolved injury/break overrides and enforces a 48h TTL on fallback/outage.
         """
         ledger = memory_ledger or warehouse
         prev_state = self.load_persisted_state(memory_ledger=ledger)
         rounds_settled = int(standings_snapshot.get("rounds_settled", 0))
         core_inj_ids = [int(x.get("player_id", 0)) for x in (squad_injuries_core or []) if x.get("player_id")]
+
+        resolved_stale, resolved_reason = self._is_stale_or_resolved_override(
+            prev_state=prev_state,
+            current_date=current_date,
+            core_inj_ids=core_inj_ids,
+            days_to_kickoff=days_to_kickoff,
+            check_ttl=False,
+        )
 
         should_call, trigger = self.detect_trigger(
             current_date=current_date,
@@ -266,8 +308,35 @@ class LLMStrategicSupervisor:
             prev_state=prev_state,
             force=force,
         )
+        if not should_call and resolved_stale:
+            should_call = True
+            trigger = resolved_reason
 
         if not should_call or self.llm_client is None:
+            is_expired, exp_reason = self._is_stale_or_resolved_override(
+                prev_state=prev_state,
+                current_date=current_date,
+                core_inj_ids=core_inj_ids,
+                days_to_kickoff=days_to_kickoff,
+                check_ttl=(should_call and self.llm_client is None),
+            )
+            if is_expired:
+                neutral = dict(DEFAULT_SUPERVISOR_STATE["overrides"])
+                reset_state = {
+                    "last_review_date": current_date[:10],
+                    "last_trigger": f"RESET_{exp_reason}",
+                    "last_rounds_settled": rounds_settled,
+                    "last_injured_core_ids": sorted(set(core_inj_ids)),
+                    "overrides": neutral,
+                }
+                self.save_persisted_state(reset_state, memory_ledger=ledger, jornada_objetivo=target_jornada_num)
+                return {
+                    "triggered": False,
+                    "llm_called": False,
+                    "trigger": f"RESET_{exp_reason}",
+                    "model_used": None,
+                    "overrides": neutral,
+                }
             cached = validate_and_clamp_overrides(prev_state.get("overrides"))
             return {
                 "triggered": False,
@@ -321,6 +390,22 @@ class LLMStrategicSupervisor:
             parsed_raw = None
 
         if parsed_raw is None:
+            is_expired, exp_reason = self._is_stale_or_resolved_override(
+                prev_state=prev_state,
+                current_date=current_date,
+                core_inj_ids=core_inj_ids,
+                days_to_kickoff=days_to_kickoff,
+                check_ttl=True,
+            )
+            if is_expired:
+                neutral = dict(DEFAULT_SUPERVISOR_STATE["overrides"])
+                return {
+                    "triggered": True,
+                    "llm_called": False,
+                    "trigger": f"{trigger}_FALLBACK_RESET_{exp_reason}",
+                    "model_used": model_used,
+                    "overrides": neutral,
+                }
             cached = validate_and_clamp_overrides(prev_state.get("overrides"))
             return {
                 "triggered": True,

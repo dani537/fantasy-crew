@@ -468,6 +468,7 @@ def validate_autopilot_plan_v2(
     auto_execute_important_sales: bool = False,
     pending_round_bonus_eur: float = 0.0,
     auto_execute_clauses: bool = False,
+    deferred_clause_pids: set = None,
 ) -> dict:
     """
     Validates a `PortfolioOptimizer.generate_daily_plan` output (v3 rules-compliant).
@@ -510,6 +511,9 @@ def validate_autopilot_plan_v2(
     cash_with_pending = cash if auto_execute_important_sales else (cash + pending_sales_eur)
 
     # 2. Clause snipes (instant settlement): enforce 48h/in-round freeze + positive cash solvency
+    #    Clauses deferred to PRE_CLAUSE_LOCK are validated against solvency/open window but NOT deducted
+    #    from today's immediate cash or morning bid exposure until PRE_CLAUSE_LOCK actually fires.
+    deferred_set = {int(x) for x in (deferred_clause_pids or set())}
     kept_clauses = []
     for c in plan.get("clause_snipes", [])[:V2_MAX_DAILY_CLAUSES]:
         if not clauses_open:
@@ -519,8 +523,10 @@ def validate_autopilot_plan_v2(
         if cash - amt < 0:
             blocked.append({**c, "blocked_reason": "Cláusula requiere superávit de caja positivo (>= 0 €)"})
             continue
-        kept_clauses.append(c)
-        if auto_execute_clauses or not c.get("requires_human_approval", False):
+        cpid = int(c.get("player_id") or 0)
+        is_def = cpid in deferred_set
+        kept_clauses.append({**c, "will_defer_to_pre_lock": is_def} if is_def else c)
+        if not is_def and (auto_execute_clauses or not c.get("requires_human_approval", False)):
             cash -= amt
     approved["clause_snipes"] = kept_clauses
 
