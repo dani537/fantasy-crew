@@ -2,28 +2,45 @@ name: Dynamic Matchday Tactical Pulse & Decision Executor (v3)
 
 on:
   # Trigger automático en GitHub Actions + compatible con Cron-job.org (`repository_dispatch`) y ejecución manual:
-  #   - Sale rápido y con 0 llamadas a Biwenger cuando no hay ventana activa ni comandos Telegram.
+  #   - Sale rápido y con 0 llamadas a Biwenger cuando no hay ventana activa.
   #   - Cubre automáticamente las 3 ventanas reales de jornada (`Partidos_Calendario`):
-  #       1) T_kickoff - 48h  -> PRE_CLAUSE_LOCK (última ventana antes del cierre de cláusulas)
+  #       1) T_kickoff - 48h  -> PRE_CLAUSE_LOCK (ventana de 42 min antes del cierre de cláusulas)
   #       2) T_kickoff - 2.5h -> PRE_KICKOFF_SOLVENCY (garantía saldo >= 0€ para no puntuar 0)
   #       3) T_kickoff - 45m  -> FINAL_LINEUP_GUARD (guardia anti-lesión/sanción de última hora del XI MILP)
-  #   - Evita 06:30-08:30 UTC para no colisionar con el tracker matinal.
+  #   - Optimizado al horario real de inicios de partido en LaLiga (14:00–21:30 Madrid => 09:15–20:45 UTC cada 30 min = 24 runs/día).
   schedule:
-    - cron: '05,25,45 7-23 * * *'
+    - cron: '15,45 9-20 * * *'
   repository_dispatch:
     types: [tactical-pulse, run-tactical-pulse]
   workflow_dispatch:
     inputs:
+      force_phase:
+        description: 'Forzar ciclo inmediato (opcional: MORNING_FULL, PRE_CLAUSE_LOCK, PRE_KICKOFF_SOLVENCY, FINAL_LINEUP_GUARD, POST_ROUND_SETTLEMENT)'
+        type: choice
+        options:
+          - ''
+          - 'MORNING_FULL'
+          - 'PRE_CLAUSE_LOCK'
+          - 'PRE_KICKOFF_SOLVENCY'
+          - 'FINAL_LINEUP_GUARD'
+          - 'POST_ROUND_SETTLEMENT'
+        required: false
+        default: ''
+      autopilot_mode:
+        description: 'Modo Autopilot (FULL_AUTO, SEMI_AUTO, DRY_RUN)'
+        type: choice
+        options:
+          - 'FULL_AUTO'
+          - 'SEMI_AUTO'
+          - 'DRY_RUN'
+        required: false
+        default: 'FULL_AUTO'
       approve_decision_id:
         description: 'Aprobar y ejecutar orden SEMI_AUTO pendiente (ej. CL-19577, BL-19577, VT-2009)'
         required: false
         default: ''
       reject_decision_id:
         description: 'Rechazar orden SEMI_AUTO pendiente (ej. CL-19577)'
-        required: false
-        default: ''
-      force_phase:
-        description: 'Forzar ciclo inmediato (opcional: MORNING_FULL, PRE_CLAUSE_LOCK, PRE_KICKOFF_SOLVENCY, FINAL_LINEUP_GUARD, POST_ROUND_SETTLEMENT)'
         required: false
         default: ''
 
@@ -52,9 +69,10 @@ jobs:
       - name: 📦 Install Dependencies
         run: pip install -r requirements.txt
 
-      - name: ⚡ Evaluate Dynamic Calendar Window, Sheet Approvals & Telegram Drain
+      - name: ⚡ Evaluate Dynamic Calendar Window & Sheet/Manual Decisions
         env:
           PYTHONUNBUFFERED: "1"
+          PYTHONPATH: "."
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_SERVICE_ACCOUNT_FILE: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_FILE }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID || vars.GOOGLE_SHEET_ID || '1V3lDapPrpGgLGVl-rvNi3Ishy70dAo22UEn24toa4kk' }}
@@ -77,9 +95,7 @@ jobs:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS || secrets.GMAIL_ADRESS || vars.GMAIL_ADDRESS || vars.GMAIL_ADRESS }}
           GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
           NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO || vars.NOTIFY_EMAIL_TO || vars.GMAIL_ADDRESS || secrets.GMAIL_ADDRESS || vars.GMAIL_ADRESS || secrets.GMAIL_ADRESS }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID || vars.TELEGRAM_ALLOWED_CHAT_ID }}
-          AUTOPILOT_MODE: ${{ vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
+          AUTOPILOT_MODE: ${{ github.event.inputs.autopilot_mode || vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
           DEFER_COMPUTER_BIDS_TO_PRE_CLOSE: ${{ vars.DEFER_COMPUTER_BIDS_TO_PRE_CLOSE || 'false' }}
           LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'auto' }}
           PRE_CLOSE_BACKUP_SLOTS: ${{ vars.PRE_CLOSE_BACKUP_SLOTS || '2' }}
@@ -90,7 +106,7 @@ jobs:
           if [ -n "$GOOGLE_SHEET_ID" ] && [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON" ]; then
             python -u -m src.tools.data_extraction.sync_local --pulse-light --no-api || true
           fi
-          ARGS=()
+          ARGS=(--no-telegram-drain --mode "$AUTOPILOT_MODE")
           if [ -n "$FORCE_PHASE" ]; then
             ARGS+=(--force-phase "$FORCE_PHASE")
           fi

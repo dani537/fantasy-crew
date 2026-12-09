@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   pre-market-close-sniper:
@@ -68,8 +68,6 @@ jobs:
       GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS || secrets.GMAIL_ADRESS || vars.GMAIL_ADDRESS || vars.GMAIL_ADRESS }}
       GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
       NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO || vars.NOTIFY_EMAIL_TO || vars.GMAIL_ADDRESS || secrets.GMAIL_ADDRESS || vars.GMAIL_ADRESS || secrets.GMAIL_ADRESS }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID || vars.TELEGRAM_ALLOWED_CHAT_ID }}
       AUTOPILOT_MODE: ${{ github.event.inputs.autopilot_mode || vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
       LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'auto' }}
       PRE_CLOSE_LEAD_SECONDS: ${{ github.event.inputs.lead_seconds || vars.PRE_CLOSE_LEAD_SECONDS || '180' }}
@@ -80,6 +78,8 @@ jobs:
     steps:
       - name: 📥 Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 🐍 Setup Python 3.10
         uses: actions/setup-python@v5
@@ -131,3 +131,23 @@ jobs:
             ARGS+=(--skip-sleep)
           fi
           python -u -m src.tools.scheduler.pre_market_close "${ARGS[@]}"
+
+      - name: 📝 Export & Persist Sniper Summary for Muse (resultats/sniper_ultim.md)
+        if: always() && steps.check_chamber.outputs.skip_run != 'true'
+        env:
+          TARGET_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          python -u -m src.tools.notifications.muse_bridge export-sniper --output resultats/sniper_ultim.md || true
+          git config user.name "fantasy-champion-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add resultats/sniper_ultim.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(resultats): actualizar resumen sniper 06:57 [skip ci]"
+            for i in 1 2 3; do
+              if git push origin "HEAD:${TARGET_BRANCH}"; then
+                break
+              fi
+              git pull --rebase --autostash origin "${TARGET_BRANCH}" || true
+              sleep 2
+            done
+          fi || true

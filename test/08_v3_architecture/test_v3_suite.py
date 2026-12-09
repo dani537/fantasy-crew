@@ -356,6 +356,7 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
             "src/tools/strategy_engine/autopilot.py",
             "src/tools/notifications/notifier.py",
             "src/tools/notifications/telegram_bot.py",
+            "src/tools/notifications/muse_bridge.py",
             "src/tools/scheduler/dynamic_dispatcher.py",
             "src/tools/backtester/market_env.py",
             "src/tools/backtester/benchmark_suite.py",
@@ -3058,6 +3059,213 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
             self.assertIn("5,823,048€", dres["subject"])
             self.assertIn(f"{summary['plan']['lineup']['expected_points']:.1f} xP", dres["subject"])
             m_em.assert_called_once()
+
+    def test_muse_bridge_safety_markdown_exporters_and_workflows(self):
+        """
+        Regression test for simplified 4-workflow Actions architecture + Muse Q&A Bridge:
+          1. HTML -> GitHub Markdown conversion is clean.
+          2. Safe read commands (/ayuda, /sniper, /resumen) & memory directives (/intocable, /nota) work with source=MUSE.
+          3. Action commands (/aprobar, /rechazar, /clausular, /cancelar_puja) NEVER execute live mutations.
+          4. /recalcular runs strictly in DRY_RUN simulation mode.
+          5. Free-form natural language (including shock phrases) NEVER triggers AutopilotRunner or live mutations.
+          6. Daily/Sniper Markdown exporters & resultats/ultim.md writer generate clean Markdown.
+          7. .github/workflows/ contains exactly the 4 simplified workflows with zero Telegram env vars.
+        """
+        import json
+        from unittest.mock import MagicMock, patch
+        from src.tools.notifications.muse_bridge import (
+            MuseDirectorBridge,
+            html_to_github_markdown,
+            render_daily_markdown,
+            render_sniper_markdown,
+            write_latest_answer_file,
+        )
+
+        # 1. HTML -> Markdown
+        md_conv = html_to_github_markdown("💰 <b>Saldo:</b> <code>12,500,000 €</code> &lt;i&gt;ok&lt;/i&gt; <i>listo</i>")
+        self.assertIn("**Saldo:**", md_conv)
+        self.assertIn("`12,500,000 €`", md_conv)
+        self.assertIn("*listo*", md_conv)
+        self.assertNotIn("<b>", md_conv)
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "mem.db")
+            dir_p = os.path.join(td, "user_directives.json")
+            mem = StrategyMemoryLedger(db_path=db_p, directives_path=dir_p, sync_sheets=False)
+            diari_md = os.path.join(td, "diari_ultim.md")
+            sniper_md = os.path.join(td, "sniper_ultim.md")
+            plan_json = os.path.join(td, "daily_plan_latest.json")
+            sniper_json = os.path.join(td, "pre_close_latest.json")
+            ultim_md = os.path.join(td, "ultim.md")
+
+            with open(plan_json, "w", encoding="utf-8") as f:
+                json.dump({
+                    "team_name": "TestFC",
+                    "league_name": "LigaTest",
+                    "mode": "FULL_AUTO",
+                    "target_jornada_num": 16,
+                    "phase_context": {"phase_name": "OPEN_TRADING"},
+                    "starting_cash": 10_000_000,
+                    "projected_cash": 6_500_000,
+                    "is_solvent": True,
+                    "plan": {
+                        "lineup": {
+                            "formation": "3-4-3",
+                            "expected_points": 61.5,
+                            "slots": [{"linea": "GK", "nombre": "Courtois", "xp": 5.8}],
+                        },
+                        "market_bids": [{"nombre": "Pedri", "bid_amount": 3_500_000}],
+                        "all_sales": [],
+                        "preventive_listings": [{"nombre": "Parche"}],
+                    },
+                }, f)
+
+            with open(sniper_json, "w", encoding="utf-8") as f:
+                json.dump({
+                    "close_date": "2026-12-09",
+                    "triggered": True,
+                    "dry_run": False,
+                    "bids_placed": 1,
+                    "cartridges_evaluated": 1,
+                    "market_has_live_bid_signal": True,
+                    "outcomes": [{
+                        "nombre": "Pedri",
+                        "status": "OK",
+                        "executed_amount": 3_500_000,
+                        "live_rivals_seen": 1,
+                        "execution_detail": "Puja colocada 1 rival",
+                    }],
+                }, f)
+
+            # 6. Exporters
+            d_txt = render_daily_markdown(plan_json)
+            self.assertIn("TestFC", d_txt)
+            self.assertIn("3-4-3", d_txt)
+            self.assertIn("Pedri", d_txt)
+            with open(diari_md, "w", encoding="utf-8") as f:
+                f.write(d_txt)
+
+            s_txt = render_sniper_markdown(sniper_json)
+            self.assertIn("2026-12-09", s_txt)
+            self.assertIn("**1 / 1**", s_txt)
+            self.assertIn("Pedri", s_txt)
+            with open(sniper_md, "w", encoding="utf-8") as f:
+                f.write(s_txt)
+
+            bridge = MuseDirectorBridge(
+                memory=mem,
+                diari_md_path=diari_md,
+                sniper_md_path=sniper_md,
+                plan_json_path=plan_json,
+                sniper_json_path=sniper_json,
+            )
+
+            # 2. Safe reads & directives
+            help_ans = bridge.handle_question("/ayuda")
+            self.assertIn("solo lectura", help_ans.lower())
+            self.assertIn("Pedri", bridge.handle_question("/sniper"))
+            self.assertIn("TestFC", bridge.handle_question("/resumen"))
+
+            dir_ans = bridge.handle_question("/intocable Lamine Yamal")
+            self.assertIn("MUSE", dir_ans)
+            saved_dir = mem._load_local_directives_dict()
+            self.assertIn("lamine yamal", [x.lower() for x in saved_dir.get("untouchables", [])])
+
+            # 3. Blocked execution commands NEVER execute or resolve pending decisions
+            did = mem.queue_pending_decision(
+                action_type="CLAUSE_SNIPE",
+                player_id=555,
+                nombre="Mbappe",
+                amount_eur=15_000_000,
+                market_price_eur=12_000_000,
+                counterparty="RivalX",
+                owner_user_id=99,
+                rationale="Test pending",
+            )
+            with patch("src.tools.notifications.telegram_bot.BiwengerMarketActions") as m_biw:
+                for blocked_cmd in (f"/aprobar {did}", f"/rechazar {did}", "/clausular Mbappe", "/cancelar_puja 12345"):
+                    ans_blk = bridge.handle_question(blocked_cmd)
+                    self.assertIn("bloqueada", ans_blk.lower())
+                    self.assertIn("tactical_pulse.yml", ans_blk)
+                m_biw.assert_not_called()
+            self.assertEqual(mem.get_decision_by_id(did)["status"], "PENDING")
+
+            # 4. /recalcular MUST run strictly in DRY_RUN mode
+            fake_sim = {
+                "projected_cash": 4_200_000,
+                "is_solvent": True,
+                "plan": {"lineup": {"formation": "4-3-3", "expected_points": 58.2}, "market_bids": [], "all_sales": []},
+            }
+            with patch.object(bridge._reader, "_ensure_warehouse_hydrated", return_value=True), \
+                 patch("src.tools.strategy_engine.autopilot.AutopilotRunner") as m_ap:
+                m_ap.return_value.execute_cycle.return_value = fake_sim
+                sim_ans = bridge.handle_question("/recalcular")
+                m_ap.assert_called_once_with(mode="DRY_RUN")
+                self.assertIn("DRY_RUN", sim_ans)
+                self.assertIn("4-3-3", sim_ans)
+
+            # 5. Natural language shock phrases NEVER trigger shock recovery or AutopilotRunner
+            fake_delta = {
+                "team_name": "TestFC",
+                "league_name": "LigaTest",
+                "balance": 8_000_000,
+                "available_max_bid": 10_000_000,
+                "fetched_at": "2026-12-09T23:00:00",
+                "currently_listed_pids": [],
+                "waiting_offers_by_pid": {},
+                "outgoing_bids": [],
+            }
+            mock_llm = MagicMock()
+            mock_llm.call.return_value = "Tu saldo actual es de 8.000.000 € y no se ha ejecutado ninguna acción."
+            with patch.object(bridge.delta_refresher, "fetch", return_value=fake_delta), \
+                 patch("src.tools.notifications.muse_bridge.TieredLLMRouter.get_client", return_value=mock_llm), \
+                 patch("src.tools.strategy_engine.autopilot.AutopilotRunner") as m_ap2:
+                nl_ans = bridge.handle_question("Me han clausulado a Pedri, recalcula ya el equipo")
+                m_ap2.assert_not_called()
+                self.assertIn("8.000.000", nl_ans)
+
+            write_latest_answer_file("¿Cómo vamos?", nl_ans, output_path=ultim_md, source="issue", actor="owner")
+            with open(ultim_md, "r", encoding="utf-8") as f:
+                ultim_txt = f.read()
+            self.assertIn("¿Cómo vamos?", ultim_txt)
+            self.assertIn("8.000.000", ultim_txt)
+
+        # 7. Simplified 4 GitHub workflows check (zero Telegram, valid YAML)
+        wf_dir = os.path.join(PROJECT_ROOT, ".github", "workflows")
+        wf_files = sorted(f for f in os.listdir(wf_dir) if f.endswith((".yml", ".yaml")))
+        self.assertEqual(
+            wf_files,
+            [
+                "daily_market_tracker.yml",
+                "muse_ask.yml",
+                "pre_market_close_sniper.yml",
+                "tactical_pulse.yml",
+            ],
+        )
+        for wf_name in wf_files:
+            with open(os.path.join(wf_dir, wf_name), "r", encoding="utf-8") as f:
+                wf_txt = f.read()
+            self.assertNotIn("TELEGRAM_BOT_TOKEN", wf_txt, f"TELEGRAM_BOT_TOKEN left in {wf_name}")
+            self.assertNotIn("TELEGRAM_ALLOWED_CHAT_ID", wf_txt, f"TELEGRAM_ALLOWED_CHAT_ID left in {wf_name}")
+            try:
+                import yaml
+                parsed = yaml.safe_load(wf_txt)
+                self.assertIsInstance(parsed, dict, f"Invalid YAML in {wf_name}")
+                self.assertIn("jobs", parsed)
+            except ImportError:
+                pass
+
+        with open(os.path.join(wf_dir, "tactical_pulse.yml"), "r", encoding="utf-8") as f:
+            tp_txt = f.read()
+        self.assertIn("15,45 9-20 * * *", tp_txt)
+        self.assertIn("--no-telegram-drain", tp_txt)
+        self.assertIn("autopilot_mode", tp_txt)
+
+        with open(os.path.join(wf_dir, "muse_ask.yml"), "r", encoding="utf-8") as f:
+            ma_txt = f.read()
+        self.assertIn("<!-- muse-bot-reply -->", ma_txt)
+        self.assertIn("resultats/ultim.md", ma_txt)
+        self.assertIn("muse-chat", ma_txt)
 
 
 if __name__ == "__main__":

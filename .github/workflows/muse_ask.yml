@@ -1,0 +1,160 @@
+name: "💬 Muse — Consulta al Director Deportivo (<30s)"
+
+on:
+  issue_comment:
+    types: [created]
+  issues:
+    types: [opened, labeled]
+  workflow_dispatch:
+    inputs:
+      question:
+        description: 'Pregunta en lenguaje natural o comando (/estado, /once, /plan, /tesis, /clausulas, /pujas, /sniper, /resumen)'
+        required: true
+        default: '/estado'
+      issue_number:
+        description: 'Número de Issue opcional donde publicar también la respuesta (vacío = solo resultats/ultim.md y Summary)'
+        required: false
+        default: ''
+
+concurrency:
+  group: fantasy-champion-muse-ask
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  muse-answer:
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event_name == 'issue_comment' &&
+          github.event.comment.user.type != 'Bot' &&
+          !contains(github.event.comment.body, '<!-- muse-bot-reply -->') &&
+          (
+            contains(github.event.issue.title, 'Chat Muse') ||
+            contains(join(github.event.issue.labels.*.name, ','), 'muse-chat')
+          ) &&
+          (
+            github.actor == github.repository_owner ||
+            github.event.comment.author_association == 'OWNER' ||
+            (vars.MUSE_ALLOWED_ACTORS != '' && contains(format(',{0},', vars.MUSE_ALLOWED_ACTORS), format(',{0},', github.actor)))
+          )
+        ) ||
+        (
+          github.event_name == 'issues' &&
+          github.event.issue.user.type != 'Bot' &&
+          contains(join(github.event.issue.labels.*.name, ','), 'muse-chat') &&
+          !contains(github.event.issue.body || '', '<!-- muse-mailbox-init -->') &&
+          (
+            github.actor == github.repository_owner ||
+            github.event.issue.author_association == 'OWNER' ||
+            (vars.MUSE_ALLOWED_ACTORS != '' && contains(format(',{0},', vars.MUSE_ALLOWED_ACTORS), format(',{0},', github.actor)))
+          )
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: "."
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_SERVICE_ACCOUNT_FILE: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_FILE }}
+      GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID || vars.GOOGLE_SHEET_ID || '1V3lDapPrpGgLGVl-rvNi3Ishy70dAo22UEn24toa4kk' }}
+      GOOGLE_SHEET_ID_MARKET: ${{ secrets.GOOGLE_SHEET_ID_MARKET || secrets.GOOGLE_SHEET_ID || '1V3lDapPrpGgLGVl-rvNi3Ishy70dAo22UEn24toa4kk' }}
+      BIWENGER_TOKEN: ${{ secrets.BIWENGER_TOKEN }}
+      BIWENGER_USERNAME: ${{ secrets.BIWENGER_USERNAME }}
+      BIWENGER_PASSWORD: ${{ secrets.BIWENGER_PASSWORD }}
+      BIWENGER_LEAGUE_ID: ${{ secrets.BIWENGER_LEAGUE_ID || vars.BIWENGER_LEAGUE_ID }}
+      BIWENGER_USER_ID: ${{ secrets.BIWENGER_USER_ID || vars.BIWENGER_USER_ID }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || secrets.LLM_PROVIDER }}
+      LLM_MODEL: ${{ vars.LLM_MODEL || secrets.LLM_MODEL }}
+      LLM_BASE_URL: ${{ vars.LLM_BASE_URL || secrets.LLM_BASE_URL }}
+      GEMINI_MODEL_DAILY: ${{ vars.GEMINI_MODEL_DAILY || 'gemini-4-hydrogen' }}
+      ACTIVE_ARCHETYPE: ${{ vars.ACTIVE_ARCHETYPE || 'HYBRID_RANK_PREDATOR' }}
+      SCORE_TYPE: ${{ vars.SCORE_TYPE || secrets.SCORE_TYPE || '5' }}
+      LANGUAGE: ${{ vars.LANGUAGE || 'es' }}
+      AUTOPILOT_MODE: ${{ vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
+      MUSE_QUESTION: ${{ github.event_name == 'issue_comment' && github.event.comment.body || (github.event_name == 'issues' && (github.event.issue.body || '/ayuda') || github.event.inputs.question) }}
+      MUSE_ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number || '' }}
+      MUSE_SOURCE: ${{ github.event_name }}
+      MUSE_ACTOR: ${{ github.actor }}
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🐍 Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: 📦 Install Dependencies
+        run: pip install -r requirements.txt
+
+      - name: ☁️ Hydrate Lightweight Strategic Memory
+        run: |
+          if [ -n "$GOOGLE_SHEET_ID" ] && { [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON" ] || [ -n "$GOOGLE_SERVICE_ACCOUNT_FILE" ]; }; then
+            python -u -m src.tools.data_extraction.sync_local --pulse-light --no-api || true
+          fi
+
+      - name: 🤖 Answer Muse Question (Read-Only + Safe Directives)
+        run: |
+          python -u -m src.tools.notifications.muse_bridge ask \
+            --output-md resultats/ultim.md \
+            --reply-file /tmp/muse_reply.md \
+            --source "$MUSE_SOURCE" \
+            --actor "$MUSE_ACTOR"
+          cat resultats/ultim.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 💬 Post Reply Comment on GitHub Issue
+        if: env.MUSE_ISSUE_NUMBER != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const issueNumber = parseInt(process.env.MUSE_ISSUE_NUMBER, 10);
+            if (!Number.isFinite(issueNumber) || issueNumber <= 0) return;
+            const body = fs.readFileSync('/tmp/muse_reply.md', 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body,
+            });
+
+      - name: 📦 Upload Answer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-answer
+          path: resultats/ultim.md
+          retention-days: 7
+
+      - name: 📝 Persist resultats/ultim.md in Repo ([skip ci])
+        env:
+          TARGET_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          git config user.name "fantasy-champion-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add resultats/ultim.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(muse): actualizar resultats/ultim.md [skip ci]"
+            for i in 1 2 3; do
+              if git push origin "HEAD:${TARGET_BRANCH}"; then
+                break
+              fi
+              echo "⚠️ Reintentando push de resultats/ultim.md tras rebase ($i/3)..."
+              git pull --rebase --autostash origin "${TARGET_BRANCH}" || true
+              sleep 2
+            done
+          fi || true

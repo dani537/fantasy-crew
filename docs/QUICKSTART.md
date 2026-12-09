@@ -62,12 +62,14 @@ Escríbele en Telegram como a un amigo (`"¿Cómo vamos de caja para el parón?"
    - `TELEGRAM_BOT_TOKEN` y `TELEGRAM_ALLOWED_CHAT_ID`
    - *(Opcional)* `GOOGLE_SHEET_ID` y `GOOGLE_SERVICE_ACCOUNT_JSON` si quieres persistencia en Google Sheets además del Dashboard Streamlit.
 3. ¡Ya está! Los workflows incluidos se encargan solos de todo:
-   - **`daily_market_tracker.yml` (Cada mañana):** Extrae los ~550 jugadores de LaLiga, entrena las predicciones y **al terminar** ejecuta `AutopilotRunner` enviándote tu Email HTML + mensaje de Telegram con las pujas hechas, el escaparate Top-5 y el once actualizado.
-   - **`tactical_pulse.yml` (Pulso dinámico de jornada):** Vigila gratis el calendario real de LaLiga (ya empiece la jornada en viernes, martes intersemanal o sábado) y dispara revisiones rápidas (`<12s`) en **3 momentos clave**:
-     1. **2,5h antes del bloqueo de cláusulas** (ej. miércoles tarde si hay bloqueo de 48h).
+   - **`daily_market_tracker.yml` (Cada mañana):** Extrae los ~550 jugadores de LaLiga, entrena las predicciones, ejecuta `AutopilotRunner` enviándote tu Email HTML y guarda el resumen en `resultats/diari_ultim.md`.
+   - **`pre_market_close_sniper.yml` (06:57 Madrid):** Dispara las pujas diferidas de `Pujas_Recamara` justo antes del cierre de mercado de las 07:00 y guarda el resultado en `resultats/sniper_ultim.md`.
+   - **`tactical_pulse.yml` (Pulso dinámico de jornada + ejecución manual):** Vigila gratis el calendario real de LaLiga cada 30 min en horario de partidos (`09–20 UTC`) y dispara revisiones rápidas (`<12s`) en **3 momentos clave**:
+     1. **45 min antes del bloqueo de cláusulas** (`-48h` del primer partido).
      2. **2,5h antes del primer partido** (garantía absoluta de `saldo >= 0 €` para no hacer un cero).
-     3. **30 min antes del primer partido** (guardia anti-lesiones de última hora en el once titular).
-   - **`telegram_responder.yml` + `deploy/cloudflare_telegram_webhook.js` (Opcional):** Si quieres respuesta instantánea en Telegram sin servidor propio, despliega las 35 líneas de `cloudflare_telegram_webhook.js` en Cloudflare Workers Free.
+     3. **45 min antes del primer partido** (guardia anti-lesiones de última hora en el once titular).
+     También incluye el botón manual (`workflow_dispatch`) para lanzar el entrenador o aprobar/rechazar órdenes `SEMI_AUTO`.
+   - **`muse_ask.yml` (Buzón interactivo para el agente Muse):** Crea y fija un Issue titulado **`💬 Chat Muse — Fantasy Champion`** con la etiqueta **`muse-chat`**. Cuando Muse (o tú) comenta una pregunta en ese Issue, la Action responde en ~20–35s como comentario Markdown con datos en vivo de Biwenger y deja copia en `resultats/ultim.md` (100% solo lectura + directivas de memoria, sin ejecuciones accidentales).
 
 ---
 

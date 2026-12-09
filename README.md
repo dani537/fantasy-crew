@@ -50,10 +50,10 @@ El proyecto incluye **4 workflows listos** en [`.github/workflows/`](.github/wor
 
 | Workflow | Cuándo corre | Qué hace exactamente |
 | :--- | :--- | :--- |
-| ⚙️ [`daily_market_tracker.yml`](.github/workflows/daily_market_tracker.yml) | Cada mañana (programado o manual) | Descarga movimientos del muro, actualiza el Data Warehouse SQLite + Sheets, recalcula predicciones ML de mercado y ejecuta el piloto completo (`--phase MORNING_FULL --notify`). |
-| ⚡ [`coach_lineup_autopilot.yml`](.github/workflows/coach_lineup_autopilot.yml) | Ejecución rápida bajo demanda (`<30s`) | Re-evalúa en segundos saldo en vivo, pujas, negociaciones, once y envía el informe actualizado sin esperar a la extracción completa. |
-| 🎯 [`tactical_pulse.yml`](.github/workflows/tactical_pulse.yml) | Ligado al calendario real de LaLiga + botón manual | Dispara pulsos quirúrgicos en 3 momentos clave (**`PRE_CLAUSE_LOCK`** `-48h`, **`PRE_KICKOFF_SOLVENCY`** `-2.5h`, **`FINAL_LINEUP_GUARD`** `-45m`) y permite aprobar/rechazar `ID`s manualmente desde GitHub. |
-| 💬 [`telegram_responder.yml`](.github/workflows/telegram_responder.yml) | Al instante ante mensajes de Telegram | Responde comandos (`/estado`, `/once`, `/tesis`, `/pendientes`, `/aprobar`, `/intocable`) sin necesitar un servidor encendido 24/7. |
+| ⚙️ [`daily_market_tracker.yml`](.github/workflows/daily_market_tracker.yml) | Cada mañana (programado o manual) | Descarga movimientos del muro, actualiza el Data Warehouse SQLite + Sheets, recalcula predicciones ML de mercado, ejecuta el piloto completo (`MORNING_FULL --notify`) y guarda el resumen en `resultats/diari_ultim.md`. |
+| 🎯 [`pre_market_close_sniper.yml`](.github/workflows/pre_market_close_sniper.yml) | 06:25/06:40 Madrid (cierre 07:00) | Dispara a las 06:57 las pujas armadas en `Pujas_Recamara` con señal en vivo de rivales y guarda el detalle en `resultats/sniper_ultim.md`. |
+| ⚡ [`tactical_pulse.yml`](.github/workflows/tactical_pulse.yml) | Cada 30m en horario LaLiga (`09–20 UTC`) + botón manual | Dispara pulsos quirúrgicos en 3 momentos clave (**`PRE_CLAUSE_LOCK`** `-48h`, **`PRE_KICKOFF_SOLVENCY`** `-2.5h`, **`FINAL_LINEUP_GUARD`** `-45m`), absorbe la ejecución manual rápida (`force_phase` + `autopilot_mode`) y permite aprobar/rechazar `ID`s desde GitHub. |
+| 💬 [`muse_ask.yml`](.github/workflows/muse_ask.yml) | Al comentar en el Issue `💬 Chat Muse` (o `workflow_dispatch`) | Buzón de consultas en vivo para tu agente **Muse**: responde preguntas en lenguaje natural y comandos (`/estado`, `/once`, `/plan`, `/tesis`, `/clausulas`, `/sniper`, `/resumen`, directivas `/intocable`...) en el mismo Issue y actualiza `resultats/ultim.md` sin riesgo de ejecución real en Biwenger. |
 
 ---
 
@@ -87,7 +87,7 @@ Para mantener este README fácil de leer, toda la parte técnica, matemática y 
 | 🧠 [**Estrategias, IA y Torneo (`docs/ESTRATEGIAS.md`)**](docs/ESTRATEGIAS.md) | Cómo funciona **`LIQUIDITY_VULTURE_PRO`**, tabla de los **11 arquetipos**, resumen del **torneo de 798 simulaciones**, posturas por clasificación, cadencia del supervisor **`gemini-4-hydrogen`**, negociación de contraofertas y topes de seguridad. |
 | 📊 [**Comparativa Visual HTML (`strategy_comparison.html`)**](data/backtests/strategy_comparison.html) | Gráficos interactivos comparando las estrategias evaluadas *(ábrelo en tu navegador)*. |
 | 📑 [**Informe del Torneo (`massive_tournament_report.md`)**](data/backtests/massive_tournament_report.md) | Resultados completos de las 3 etapas (`M1`, `M2`, `M3`) sobre `105` días causales (`J1..J12`) con `0` insolvencias en el podio. |
-| ⚡ [**Guía Rápida e Instalación (`docs/QUICKSTART.md`)**](docs/QUICKSTART.md) | Configuración de `.env` / secretos de GitHub Actions, Webhook Telegram en Cloudflare Workers Free y comandos diarios. |
+| ⚡ [**Guía Rápida e Instalación (`docs/QUICKSTART.md`)**](docs/QUICKSTART.md) | Configuración de `.env` / secretos de GitHub Actions, buzón de consultas para **Muse** (`muse_ask.yml`) y comandos diarios. |
 | 🏗️ [**Arquitectura de Datos y Backtesting (`docs/ARQUITECTURA_DATOS_Y_BACKTESTING.md`)**](docs/ARQUITECTURA_DATOS_Y_BACKTESTING.md) | Cómo se sincroniza Dual-Sink (SQLite + Google Sheets) reconstruyendo saldos históricos con `0 €` de desviación. |
 | 📋 [**Manual de Google Sheets (`docs/GOOGLE_SHEETS_TRACKER.md`)**](docs/GOOGLE_SHEETS_TRACKER.md) | Explicación de pestañas (`Movimientos`, `Saldos_Estimados`, `Decisiones_Pendientes`, etc.). |
 | 📈 [**Estudio y Roadmap del Modelo de Mercado**](docs/ESTUDIO_PREDICCION_VALOR_MERCADO.md) | Cómo se predicen subidas y bajadas a 24–48h ([ver también Roadmap](docs/ROADMAP_MEJORAS_PREDICCION_MERCADO.md)). |
