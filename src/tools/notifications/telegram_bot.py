@@ -817,7 +817,7 @@ class TelegramDirectorBot:
         )
         plan = res.get("plan") or {}
         lu = plan.get("lineup") or {}
-        cash = int(res.get("starting_cash", 0))
+        cash = int(res.get("projected_cash", res.get("starting_cash", 0)) or 0)
         solvent = "✅ Solvente" if res.get("is_solvent") else "⚠️ En descubierto"
         bids_cnt = len(plan.get("market_bids") or [])
         return (

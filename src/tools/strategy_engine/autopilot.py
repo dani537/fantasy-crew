@@ -1457,9 +1457,95 @@ class AutopilotRunner:
         validated["projected_cash_with_pending_sales"] = actual_projected_cash_with_pending
         validated["is_safe"] = actual_is_safe
 
-        # 5E. Optimal MILP Starting XI Sync (Daily morning + Pre-kickoff Solvency + Final 30m Anti-Injury Guard!)
+        # 5E. Recompute Optimal MILP Starting XI when live mutations changed the squad (e.g., clausulazo / sale / counter-offer),
+        #     then sync Biwenger Starting XI (`MORNING_FULL`, `POST_ROUND_SETTLEMENT`, `PRE_KICKOFF_SOLVENCY`, `FINAL_LINEUP_GUARD`,
+        #     AND `PRE_CLAUSE_LOCK` whenever a clause/sale actually mutated our squad!).
+        initial_owned_pids = (
+            {int(x) for x in ctx["squad_df"]["player_id"].tolist() if pd.notna(x)}
+            if (ctx.get("squad_df") is not None and not ctx["squad_df"].empty)
+            else set()
+        )
+        owned_pids_now = (initial_owned_pids | acquired_pids_now) - sold_pids_now
+        if (acquired_pids_now or sold_pids_now) and owned_pids_now:
+            try:
+                mkt_src = ctx.get("market_today_df")
+                post_sq_parts: List[pd.DataFrame] = []
+                seen_post_pids: Set[int] = set()
+                if mkt_src is not None and not mkt_src.empty and "player_id" in mkt_src.columns:
+                    sub_m = mkt_src[mkt_src["player_id"].isin(owned_pids_now)].copy()
+                    if not sub_m.empty:
+                        post_sq_parts.append(sub_m)
+                        seen_post_pids.update(int(x) for x in sub_m["player_id"].tolist() if pd.notna(x))
+                sq_src = ctx.get("squad_df")
+                missing_post = owned_pids_now - seen_post_pids
+                if missing_post and sq_src is not None and not sq_src.empty and "player_id" in sq_src.columns:
+                    sub_s = sq_src[sq_src["player_id"].isin(missing_post)].copy()
+                    if not sub_s.empty:
+                        post_sq_parts.append(sub_s)
+                if post_sq_parts:
+                    post_sq = pd.concat(post_sq_parts, ignore_index=True).drop_duplicates(subset=["player_id"]).reset_index(drop=True)
+                    post_milp = self.optimizer.solve_joint_lineup_and_solvency_milp(
+                        squad_df=post_sq,
+                        xp_table=xp_table,
+                        efr_map=efr_map,
+                        current_cash=actual_projected_cash,
+                        must_be_solvent=False,
+                    )
+                    if post_milp.get("lineup_ids"):
+                        approved_plan["lineup"] = {
+                            "formation": post_milp["formation"],
+                            "player_ids": post_milp["lineup_ids"],
+                            "slots": post_milp["lineup_slots"],
+                            "expected_points": post_milp["expected_xi_points"],
+                        }
+                        # Refresh `Tesis_Activos` for any newly acquired player so theses/Telegram stay in sync too
+                        if not self.dry_run and ctx.get("is_live_api"):
+                            try:
+                                cur_theses = [
+                                    t for t in (approved_plan.get("asset_theses") or [])
+                                    if int(t.get("player_id") or 0) not in sold_pids_now
+                                ]
+                                cur_t_pids = {int(t.get("player_id") or 0) for t in cur_theses}
+                                xp_map_post = {
+                                    int(r["player_id"]): r for r in xp_table.to_dict("records")
+                                } if (xp_table is not None and not xp_table.empty) else {}
+                                for new_pid in sorted(acquired_pids_now - cur_t_pids):
+                                    prow = post_sq[post_sq["player_id"] == new_pid]
+                                    if prow.empty:
+                                        continue
+                                    pr_rec = prow.iloc[0]
+                                    xp_r = xp_map_post.get(new_pid, {})
+                                    xp_h_n = float(xp_r.get("xp_healthy", xp_r.get("xp_best", 0.0)) or 0.0)
+                                    pr_eur = int(round(float(pd.to_numeric(pr_rec.get("precio"), errors="coerce") or 0.0)))
+                                    cl_eur = int(round(float(pd.to_numeric(pr_rec.get("clausula_actual"), errors="coerce") or self.rules.compute_official_clause(pr_eur))))
+                                    cur_theses.append({
+                                        "player_id": new_pid,
+                                        "nombre": str(pr_rec.get("nombre") or ""),
+                                        "rol": "STRUCTURAL_STARTER" if xp_h_n >= 4.5 else "SPECULATIVE_FLIP",
+                                        "fecha_compra": str(ctx["date"])[:10],
+                                        "precio_compra": pr_eur,
+                                        "precio_actual": pr_eur,
+                                        "clausula_actual": cl_eur,
+                                        "coste_reposicion": pr_eur,
+                                        "escasez_tier": "SCARCE",
+                                        "npv_hold": pr_eur,
+                                        "npv_sell": int(round(pr_eur * 0.95)),
+                                        "recomendacion_npv": "HOLD",
+                                        "ultima_oferta": 0,
+                                        "intocable": False,
+                                        "forzar_venta": False,
+                                        "tesis_resumen": f"STRUCTURAL_STARTER | xP_sano={xp_h_n:.1f} | Adquirido en vivo ({str(ctx['date'])[:10]})",
+                                    })
+                                approved_plan["asset_theses"] = cur_theses
+                                self.memory.update_squad_theses(cur_theses, current_date=str(ctx["date"])[:10])
+                            except Exception:
+                                pass
+            except Exception as e_pm:
+                print(f"⚠️ Aviso recalculando XI post-ejecución: {e_pm}")
+
         lineup_info = approved_plan.get("lineup", {})
-        if lineup_info and lineup_info.get("player_ids") and self.trigger_phase != "PRE_CLAUSE_LOCK":
+        should_sync_lineup = (self.trigger_phase != "PRE_CLAUSE_LOCK") or bool(acquired_pids_now or sold_pids_now)
+        if lineup_info and lineup_info.get("player_ids") and should_sync_lineup:
             if self.mode in ("SEMI_AUTO", "FULL_AUTO") or self.dry_run:
                 try:
                     res = market_actions.set_lineup(
@@ -1487,12 +1573,6 @@ class AutopilotRunner:
             approved_plan["preventive_listings"] = []
 
         # 5G. Reconcile Human-Gated Pending Decisions against Live/Post-Execution State
-        initial_owned_pids = (
-            {int(x) for x in ctx["squad_df"]["player_id"].tolist() if pd.notna(x)}
-            if (ctx.get("squad_df") is not None and not ctx["squad_df"].empty)
-            else set()
-        )
-        owned_pids_now = (initial_owned_pids | acquired_pids_now) - sold_pids_now
         offers_after = {
             int(pid): meta
             for pid, meta in (ctx.get("offers_meta_by_pid") or {}).items()

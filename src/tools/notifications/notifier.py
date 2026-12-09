@@ -178,9 +178,11 @@ class NotificationHub:
         lineup = plan.get("lineup") or {}
         pending = pending_decisions or []
 
+        # Use actual post-execution projected cash in subject/headline whenever operations mutated cash
+        display_cash = int(cycle_summary.get("projected_cash", cycle_summary.get("starting_cash", 0)) or 0)
         subj = (
             f"🏆 [{league_name}] {team_name} — J{j_num} ({trigger_label}) | "
-            f"Saldo: {int(cycle_summary.get('starting_cash', 0)):,}€ | XI: {lineup.get('expected_points', 0):.1f} xP"
+            f"Saldo: {display_cash:,}€ | XI: {lineup.get('expected_points', 0):.1f} xP"
         )
         if pending:
             subj = f"🔔 [{len(pending)} APROBACIÓN PENDIENTE] " + subj
@@ -964,13 +966,24 @@ class NotificationHub:
             else "<span style='color:#d97706;font-weight:700;'>🔒 Cerradas (48h/J)</span>"
         )
         kickoff_short = esc(str(phase_ctx.get("next_kickoff_ts", "N/D")))[:16]
+        cash_changed = abs(proj_cash - start_cash) >= 1
+        cash_primary = proj_cash if cash_changed else start_cash
+        cash_secondary_html = (
+            f"<div style='font-size:12px;color:#475569;margin-bottom:3px;'>Inicial: <b>{start_cash:,} €</b>"
+            + (f" <span style='color:#0284c7;font-size:11px;'>({proj_pend_cash:,} € tras OK)</span>" if proj_pend_cash > proj_cash + 10_000 else "")
+            + "</div>"
+            if cash_changed
+            else f"<div style='font-size:12px;color:#475569;margin-bottom:3px;'>Proy: <b>{proj_cash:,} €</b>"
+            + (f" <span style='color:#0284c7;font-size:11px;'>({proj_pend_cash:,} € tras OK)</span>" if proj_pend_cash > proj_cash + 10_000 else "")
+            + "</div>"
+        )
         kpi_strip_html = f"""
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top:14px;">
           <tr>
             <td class="kpi-col" width="32%" valign="top" style="background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:13px 14px;">
               <div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;color:#64748b;text-transform:uppercase;">💰 Tesorería</div>
-              <div style="font-size:16px;font-weight:800;color:#0f172a;margin:5px 0 3px 0;">{start_cash:,} €</div>
-              <div style="font-size:12px;color:#475569;margin-bottom:3px;">Proy: <b>{proj_cash:,} €</b>{f' <span style="color:#0284c7;font-size:11px;">({proj_pend_cash:,} € tras OK)</span>' if proj_pend_cash > proj_cash + 10_000 else ''}</div>
+              <div style="font-size:16px;font-weight:800;color:#0f172a;margin:5px 0 3px 0;">{cash_primary:,} €</div>
+              {cash_secondary_html}
               {f'<div style="font-size:11px;color:#047857;margin-bottom:3px;">💵 Prima J{(summary.get("pending_round_bonus") or {}).get("jornada_num", "?")}: <b>+{int((summary.get("pending_round_bonus") or {}).get("conservative_bonus_eur") or 0):,} €</b></div>' if int((summary.get("pending_round_bonus") or {}).get("conservative_bonus_eur") or 0) > 0 else ''}
               {f'<div style="font-size:11px;color:#475569;margin-bottom:5px;">Puja máx: <b>{eff_max_bid:,} €</b></div>' if eff_max_bid > 0 else ''}
               {solvency_pill}

@@ -2961,6 +2961,104 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
             self.assertEqual(res_ttl["overrides"]["posture_override"], "AUTO")
             self.assertEqual(res_ttl["overrides"]["overbid_cap_delta"], 0.0)
 
+    def test_post_clause_recomputes_and_syncs_new_lineup_in_biwenger_and_email(self):
+        """Regression test for live 2026-12-09 Bartra clausulazo: newly acquired player MUST enter XI + set_lineup even in PRE_CLAUSE_LOCK."""
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from src.tools.strategy_engine.autopilot import AutopilotRunner
+        from src.tools.notifications.notifier import NotificationHub
+
+        sq_rows = [{"player_id": 101, "nombre": "GK1", "posicion": "Portero", "equipo": "E1", "propietario_liga": "Dani SR", "precio": 3_000_000, "subida_24h": 0, "estado": "ok"}]
+        xp_rows = [{"player_id": 101, "nombre": "GK1", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 4.0, "xp_healthy": 4.0, "xp_GK": 4.0, "p_start": 0.9, "is_available": True}]
+        for idx in range(4):
+            pid = 102 + idx
+            x_v = 1.3 if pid == 105 else 4.5
+            sq_rows.append({"player_id": pid, "nombre": f"DF_{pid}", "posicion": "Defensa", "equipo": "E1", "propietario_liga": "Dani SR", "precio": 1_000_000, "subida_24h": 0, "estado": "ok"})
+            xp_rows.append({"player_id": pid, "nombre": f"DF_{pid}", "best_line": "DF", "natural_pos": "DF", "valid_lines": "DF", "xp_best": x_v, "xp_healthy": x_v, "xp_DF": x_v, "p_start": 0.9, "is_available": True})
+        for idx in range(3):
+            pid = 106 + idx
+            sq_rows.append({"player_id": pid, "nombre": f"MF_{pid}", "posicion": "Centrocampista", "equipo": "E1", "propietario_liga": "Dani SR", "precio": 3_000_000, "subida_24h": 0, "estado": "ok"})
+            xp_rows.append({"player_id": pid, "nombre": f"MF_{pid}", "best_line": "MF", "natural_pos": "MF", "valid_lines": "MF", "xp_best": 5.5, "xp_healthy": 5.5, "xp_MF": 5.5, "p_start": 0.9, "is_available": True})
+        for idx in range(3):
+            pid = 109 + idx
+            sq_rows.append({"player_id": pid, "nombre": f"FW_{pid}", "posicion": "Delantero", "equipo": "E1", "propietario_liga": "Dani SR", "precio": 3_000_000, "subida_24h": 0, "estado": "ok"})
+            xp_rows.append({"player_id": pid, "nombre": f"FW_{pid}", "best_line": "FW", "natural_pos": "FW", "valid_lines": "FW", "xp_best": 4.5, "xp_healthy": 4.5, "xp_FW": 4.5, "p_start": 0.9, "is_available": True})
+
+        sq_df = pd.DataFrame(sq_rows)
+        bartra_row = {"player_id": 1125, "nombre": "Bartra", "posicion": "Defensa", "equipo": "Betis", "propietario_liga": "Birra München", "precio": 5_540_000, "subida_24h": 10_000, "estado": "ok", "clausula_actual": 12_055_898}
+        mkt_df = pd.concat([sq_df, pd.DataFrame([bartra_row])], ignore_index=True)
+        xp_df = pd.DataFrame(xp_rows + [{"player_id": 1125, "nombre": "Bartra", "best_line": "DF", "natural_pos": "DF", "valid_lines": "DF", "xp_best": 6.7, "xp_healthy": 6.7, "xp_DF": 6.7, "p_start": 0.9, "is_available": True}])
+
+        cal_df = pd.DataFrame([{"jornada_num": 16, "part_int": 1, "fecha_hora": "2026-12-11 21:00:00", "estado_partido": "pending", "round_id": 160}])
+        phase_pre_lock = LeagueRulesEngine.load().resolve_round_phase(cal_df, now_ts=pd.Timestamp("2026-12-09 20:58:00"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dbp = os.path.join(tmp, "clause_xi.db")
+            ap = AutopilotRunner(mode="FULL_AUTO", db_path=dbp, dry_run=False, today_date="2026-12-09", trigger_phase="PRE_CLAUSE_LOCK", use_live_delta=False)
+            ap.memory = StrategyMemoryLedger(db_path=dbp, sync_sheets=False)
+            ap.view = MagicMock()
+            ap.view.df_calendar = cal_df
+            ap.view.get_past_match_reports.return_value = pd.DataFrame()
+            ap.view.get_calendar_causal.return_value = cal_df
+            ap.view.get_comuniate_for_round.return_value = pd.DataFrame()
+            ap.view.get_past_bids.return_value = pd.DataFrame()
+            ap.view.get_manager_snapshots.return_value = pd.DataFrame()
+
+            fake_ctx = {
+                "date": "2026-12-09", "team_name": "Dani SR", "team_id": 9878097, "league_name": "AZ Finance", "league_id": 1643248,
+                "current_cash": 17_878_946.0, "pending_round_bonus": {}, "pending_round_bonus_eur": 0.0, "is_solvent": True,
+                "standings_snapshot": {"my_rank": 12, "total_managers": 15, "my_points": 619, "leader_points": 864, "second_points": 815, "podium_points": 739, "rounds_settled": 15, "my_net_worth": 74_000_000, "leader_net_worth": 112_000_000},
+                "squad_df": sq_df, "market_today_df": mkt_df, "listings_df": pd.DataFrame(),
+                "offers_map": {}, "offer_id_by_pid": {}, "offers_meta_by_pid": {},
+                "rival_incoming_offers": [], "incoming_counter_offers": [], "outgoing_bids": [],
+                "available_max_bid": 25_000_000, "committed_bids_eur": 0, "league_bulletin": {},
+                "currently_listed_pids": set(), "manager_id_by_name": {"Birra München": 12630338},
+                "sell_locked_ids": set(), "clause_locked_ids": set(), "owned_players_meta": {},
+                "phase_ctx": phase_pre_lock, "target_jornada_num": 16, "is_kickoff_day": False, "days_to_kickoff": 2,
+                "indebted_rivals": set(), "league_median_max_bid": None, "max_rival_pp": 20_000_000.0,
+                "directives": {"untouchable_ids": set(), "force_sell_ids": set(), "blacklist_buy_ids": set(), "priority_target_ids": set()},
+                "recent_sold_ids": set(), "is_live_api": True, "comuniate_refreshed_records": [], "comuniate_refreshed_jornada": None,
+            }
+            pre_milp = ap.optimizer.solve_joint_lineup_and_solvency_milp(sq_df, xp_df, {1125: 0.0}, 17_878_946.0, must_be_solvent=False)
+            mock_raw_plan = {
+                "date": "2026-12-09", "starting_cash": 17_878_946.0, "is_kickoff_day": False, "clauses_open": True, "can_use_credit_leverage": True,
+                "routine_sales": [], "solvency_sales": [], "all_sales": [], "market_bids": [],
+                "clause_snipes": [{
+                    "action_type": "CLAUSE_SNIPE", "player_id": 1125, "nombre": "Bartra", "position": "DF",
+                    "seller": "Birra München", "market_price": 5_540_000, "amount": 12_055_898, "delta_xp_xi": 5.4,
+                    "scarcity_tier": "SCARCE", "expected_surplus": 20_000_000, "requires_human_approval": False,
+                }],
+                "defensive_shields": [], "preventive_listings": [], "asset_theses": [], "scarcity_summary": {},
+                "lineup": {"formation": pre_milp["formation"], "player_ids": pre_milp["lineup_ids"], "slots": pre_milp["lineup_slots"], "expected_points": pre_milp["expected_xi_points"]},
+            }
+
+            with patch.object(ap, "load_active_context", return_value=fake_ctx), \
+                 patch.object(ap.xp_engine, "compute_xp_table", return_value=xp_df), \
+                 patch.object(ap.optimizer, "generate_daily_plan", return_value=mock_raw_plan), \
+                 patch("src.tools.strategy_engine.autopilot.CausalEFRPredictor.predict_efr_72h_and_shocks", return_value=({}, {})), \
+                 patch("src.tools.strategy_engine.autopilot.BiwengerMarketActions") as m_act, \
+                 patch("src.tools.strategy_engine.autopilot.LLMStrategicSupervisor.evaluate_or_reuse", return_value={"triggered": False, "llm_called": False, "overrides": {}}):
+                m_act.return_value.pay_clause.return_value = {"status": "OK", "player_id": 1125}
+                m_act.return_value.set_lineup.return_value = {"status": "OK"}
+                summary = ap.execute_cycle(generate_briefing=False, send_notifications=False)
+
+            new_xi_ids = set(summary["plan"]["lineup"]["player_ids"])
+            self.assertIn(1125, new_xi_ids, "Post-clause Bartra MUST replace weak defender in MILP XI!")
+            self.assertNotIn(105, new_xi_ids)
+            self.assertGreater(summary["plan"]["lineup"]["expected_points"], pre_milp["expected_xi_points"] + 5.0)
+            self.assertEqual(int(summary["projected_cash"]), 17_878_946 - 12_055_898)
+            m_act.return_value.set_lineup.assert_called_once()
+            synced_ids = set(m_act.return_value.set_lineup.call_args.kwargs["ordered_player_ids"])
+            self.assertIn(1125, synced_ids)
+
+            hub = NotificationHub()
+            with patch.object(hub, "send_email", return_value={"sent": True}) as m_em, \
+                 patch.object(hub, "send_telegram", return_value={"sent": True}):
+                dres = hub.dispatch_cycle_report(summary, trigger_label="PRE_CLAUSE_LOCK")
+            self.assertIn("5,823,048€", dres["subject"])
+            self.assertIn(f"{summary['plan']['lineup']['expected_points']:.1f} xP", dres["subject"])
+            m_em.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
