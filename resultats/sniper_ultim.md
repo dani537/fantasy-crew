@@ -1,9 +1,5 @@
-# 🎯 Resultado Sniper Cierre de Mercado (2026-12-10)
+# 🎯 Resultado Sniper Cierre de Mercado (06:57)
 
-- **Actualizado:** `2026-12-10 06:57:15 CET`
-- **Disparado:** `SÍ` · **Modo:** `LIVE` · **Señal rivales:** `LIVE`
-- **Pujas colocadas:** **1 / 2**
+*Actualizado:* `2026-12-10 20:53:06 CET`
 
-## Detalle por jugador
-- **Ndukwe:** `EXECUTED` · `821,900 €` (0 rivales) — Escalón 0 -> 821,900€ (ahorro +6,981€ vs ciegas)
-- **Óskarsson:** `SKIPPED_CONTESTED` · `0 €` (2+ rivales) — Descartado al detectar 2+ rival(es) sin margen
+No hay ningún disparo registrado todavía (`pre_close_latest.json` no disponible).
