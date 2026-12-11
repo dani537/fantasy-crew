@@ -1,24 +1,21 @@
 # 💬 Última Consulta — Muse ↔ Fantasy Champion
 
-- **Fecha:** `2026-12-09 23:58:56 CET` · **Canal:** `issue_comment` · **Autor:** `dani537`
-- **Pregunta:** Què tal la plantilla? Estem tranquils de cara a la J16? Quant saldo hi ha i tenim algun jugador que ens interessi fitxar o vigilar ara mateix?
+- **Fecha:** `2026-12-11 14:25:39 CET` · **Canal:** `workflow_dispatch` · **Autor:** `dani537`
+- **Pregunta:** tienes una oferta, mira que haces con ella
 
 ---
 
-Hola Muse! Aquí tens l'estat quantitatiu de **AZ Finance** de cara a la **J16**:
+Actualmente constan **4 ofertas recibidas esperando respuesta** (con 5/5 jugadores en el escaparate preventivo). El feed en vivo no detalla el jugador ni el importe exacto de cada una, pero el criterio del sistema en modo `FULL_AUTO` a **6.6 h del kickoff** (`21:00`) es el siguiente:
 
-### 1. Plantilla i tranquil·litat (J16)
-* **Estat de la jornada:** Falten **45.0 h** per al kickoff (`2026-12-11 21:00:00`). Estem en fase `CLAUSES_FROZEN_PRE_KICKOFF` (clàusules tancades des de les 21:00h), així que la plantilla està protegida contra robatoris.
-* **Autopilot i Onze:** Mode `FULL_AUTO` actiu i **0 decisions pendents**. L'última sessió registrada (20:40:40) projectava un **XI 4-4-2 amb 57.8 xP**, tot i que en el snapshot MILP en viu apareix ara com a `N/D (0 xP)`.
-* **Pilars (`FRANCHISE_CORE`):** Berenguer, Bartra, Arda Güler i Mario Soriano.
+### 📊 Estado y Criterio Cuantitativo
+* **Caja actual:** `3,451,998 €` (solvente; puja máxima `20,139,498 €`). El plan matinal de las `09:05` contemplaba **0 ventas**.
+* **Candidatos prioritarios de venta (`NPV_SELL > NPV_HOLD`):**
+  * **Rubén García** (`SPECULATIVE_FLIP`, rolls=0) — fuera del XI titular.
+  * **Mandi** (`SPECULATIVE_FLIP`, rolls=7) — fuera del XI titular.
+  * **Mario Soriano** — *matiz importante*: aunque es candidato por NPV, actualmente figura en el **XI óptimo 5-4-1 (53.8 xP)** aportando `2.9 xP`. Si no hay recambio garantizado en plantilla antes de las `21:00`, el optimizador ponderará no dejar cojo el once.
+* **Intocables (`FRANCHISE_CORE`):** Berenguer, Bartra, Arda Güler y Fofana no se venden.
 
-### 2. Saldo i liquiditat
-* **Saldo actual:** **4,430,548 €**
-* **Puja màxima disponible:** **13,959,048 €**
-* **Activitat al mercat:** Límit de vendes simultànies complet (**5/5** listats), **2** ofertes rebudes esperant resposta i **2** puges sortints actives.
-
-### 3. Jugadors a vigilar o fitxar
-* **Vigilar per venda (`NPV_SELL > NPV_HOLD`):** **Mandi** i **Diego Rico** (aquest últim en `SPECULATIVE_FLIP` amb `rolls=5`).
-* **Fitxatges:** En aquest context en viu **no figuren els noms del mercat actual ni el detall de les 2 puges sortints actives**, per tant no disposem dels objectius concrets de compra en aquest resum.
-
-*(Recordatori: aquest canal és només de consulta. Si voleu executar alguna operació o marcar preferències, podeu llançar `tactical_pulse.yml` manualment o deixar una directiva amb `/intocable`, `/vetar`, `/nota`, etc.)*
+### ⚙️ Cómo proceder
+Este canal es **únicamente de consulta** (no acepta ni rechaza ofertas en Biwenger). 
+* Si quieres que el motor evalúe y ejecute la mejor decisión sobre esas 4 ofertas de inmediato, lanza manualmente **`tactical_pulse.yml`**.
+* Si quieres bloquear o forzar alguna salida antes del pulso, deja una directiva con **`/intocable`**, **`/vetar`** o **`/nota`**.
