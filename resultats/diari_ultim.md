@@ -1,18 +1,19 @@
 # 📋 Resumen Diario — Dani SR (AZ Finance)
 
-- **Actualizado:** `2026-12-12 09:05:06 CET`
+- **Actualizado:** `2026-12-13 09:05:35 CET`
 - **Jornada / Fase:** `J17` · `IN_ROUND_ACTIVE` · Modo `FULL_AUTO`
-- **Caja inicial:** `3,451,998 €` → **Caja proyectada:** `4,773,898 €` (✅ Solvente)
-- **Once Óptimo MILP:** `5-4-1` (**50.4 xP**)
+- **Caja inicial:** `2,614,467 €` → **Caja proyectada:** `3,316,267 €` (✅ Solvente)
+- **Once Óptimo MILP:** `5-4-1` (**50.2 xP**)
 
 ## ⚽ Alineación Titular
-- **GK:** Remiro (4.2)
-- **DF:** Berenguer (7.1), Suazo (5.1), Bartra (4.8), Diego Rico (3.4), Freeman (2.6)
-- **MF:** Fofana (6.6), Mario Soriano (4.6), Requena (4.3), Arda Güler (3.6)
+- **GK:** Remiro (4.1)
+- **DF:** Berenguer (7.2), Suazo (5.1), Bartra (4.8), Castrín (4.3), Diego Rico (3.3)
+- **MF:** Fofana (6.6), Mario Soriano (4.6), Arda Güler (3.6), Rubén García (2.2)
 - **FW:** Fer Niño (4.2)
 
 ## 💸 Movimientos del Plan
-- **Pujas de mercado:** 0
+- **Pujas de mercado:** 1
+  - Yuri: `2,600,000 €`
 - **Ventas:** 1
-  - Mandi: `0 €`
-- **Escaparate preventivo:** 3 jugador(es)
+  - Ndukwe: `0 €`
+- **Escaparate preventivo:** 4 jugador(es)
