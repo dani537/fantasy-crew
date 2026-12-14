@@ -1,4 +1,4 @@
-name: Pre-Market-Close Bid Sniper (06:57 Madrid)
+name: "2. 🎯 Sniper Cierre Mercado (06:57 · Pujas en Recámara)"
 
 on:
   # 1. Respaldo nativo en GitHub Actions (cobreix horari d'estiu CEST 04:25 UTC i hivern CET 05:25 UTC = 06:25 Madrid).

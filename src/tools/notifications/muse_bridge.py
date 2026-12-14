@@ -268,7 +268,7 @@ class MuseDirectorBridge:
             "Por seguridad, `muse_ask.yml` está configurado exclusivamente para **consultas y directivas de memoria** "
             "(cero movimientos automáticos de dinero, cláusulas o alineación).\n\n"
             "**Cómo ejecutarlo si el mánager lo aprueba:**\n"
-            "- Ve a **GitHub Actions → `Dynamic Matchday Tactical Pulse & Decision Executor` (`tactical_pulse.yml`) → Run workflow**.\n"
+            "- Ve a **GitHub Actions → `3. ⚡ Lanzar Agente Rápido (~2 min) y Pulso de Jornada` (`tactical_pulse.yml`) → Run workflow**.\n"
             "- Usa `approve_decision_id` / `reject_decision_id` para órdenes pendientes, o `force_phase` + `autopilot_mode` para lanzar el piloto."
         )
 

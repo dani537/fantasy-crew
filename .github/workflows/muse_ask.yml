@@ -1,4 +1,4 @@
-name: "💬 Muse — Consulta al Director Deportivo (<30s)"
+name: "4. 💬 Preguntar al Agente — Muse (Solo lectura, <30s)"
 
 on:
   issue_comment:

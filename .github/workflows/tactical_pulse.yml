@@ -1,4 +1,4 @@
-name: Dynamic Matchday Tactical Pulse & Decision Executor (v3)
+name: "3. ⚡ Lanzar Agente Rápido (~2 min) y Pulso de Jornada"
 
 on:
   # Trigger automático en GitHub Actions + compatible con Cron-job.org (`repository_dispatch`) y ejecución manual:
@@ -15,19 +15,19 @@ on:
   workflow_dispatch:
     inputs:
       force_phase:
-        description: 'Forzar ciclo inmediato (opcional: MORNING_FULL, PRE_CLAUSE_LOCK, PRE_KICKOFF_SOLVENCY, FINAL_LINEUP_GUARD, POST_ROUND_SETTLEMENT)'
+        description: 'Qué lanzar: MORNING_FULL = trabajo completo de la mañana en ~2 min (sin descarga de 90 min). Usa SOLO_APROBAR_O_CALENDARIO si solo apruebas/rechazas un ID.'
         type: choice
         options:
-          - ''
           - 'MORNING_FULL'
+          - 'SOLO_APROBAR_O_CALENDARIO'
           - 'PRE_CLAUSE_LOCK'
           - 'PRE_KICKOFF_SOLVENCY'
           - 'FINAL_LINEUP_GUARD'
           - 'POST_ROUND_SETTLEMENT'
         required: false
-        default: ''
+        default: 'MORNING_FULL'
       autopilot_mode:
-        description: 'Modo Autopilot (FULL_AUTO, SEMI_AUTO, DRY_RUN)'
+        description: 'Modo de ejecución: FULL_AUTO (ejecuta en Biwenger), SEMI_AUTO (pide OK en grandes ops), DRY_RUN (solo simula)'
         type: choice
         options:
           - 'FULL_AUTO'
@@ -49,7 +49,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   tactical-pulse:
@@ -103,11 +103,11 @@ jobs:
           APPROVE_ID: ${{ github.event.inputs.approve_decision_id }}
           REJECT_ID: ${{ github.event.inputs.reject_decision_id }}
         run: |
-          if [ -n "$GOOGLE_SHEET_ID" ] && [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON" ]; then
+          if [ -n "$GOOGLE_SHEET_ID" ] && { [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON" ] || [ -n "$GOOGLE_SERVICE_ACCOUNT_FILE" ]; }; then
             python -u -m src.tools.data_extraction.sync_local --pulse-light --no-api || true
           fi
           ARGS=(--no-telegram-drain --mode "$AUTOPILOT_MODE")
-          if [ -n "$FORCE_PHASE" ]; then
+          if [ -n "$FORCE_PHASE" ] && [ "$FORCE_PHASE" != "SOLO_APROBAR_O_CALENDARIO" ]; then
             ARGS+=(--force-phase "$FORCE_PHASE")
           fi
           if [ -n "$APPROVE_ID" ]; then
@@ -117,3 +117,25 @@ jobs:
             ARGS+=(--reject-id "$REJECT_ID")
           fi
           python -u -m src.tools.scheduler.dynamic_dispatcher "${ARGS[@]}"
+
+      - name: 📝 Export & Persist Daily Summary for Muse (resultats/diari_ultim.md)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.force_phase == 'MORNING_FULL' && github.event.inputs.autopilot_mode != 'DRY_RUN'
+        env:
+          PYTHONUNBUFFERED: "1"
+          PYTHONPATH: "."
+          TARGET_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          python -u -m src.tools.notifications.muse_bridge export-daily --output resultats/diari_ultim.md || true
+          git config user.name "fantasy-champion-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add resultats/diari_ultim.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(resultats): actualizar resumen diario manual [skip ci]"
+            for i in 1 2 3; do
+              if git push origin "HEAD:${TARGET_BRANCH}"; then
+                break
+              fi
+              git pull --rebase --autostash origin "${TARGET_BRANCH}" || true
+              sleep 2
+            done
+          fi || true

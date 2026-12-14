@@ -62,14 +62,13 @@ Escríbele en Telegram como a un amigo (`"¿Cómo vamos de caja para el parón?"
    - `TELEGRAM_BOT_TOKEN` y `TELEGRAM_ALLOWED_CHAT_ID`
    - *(Opcional)* `GOOGLE_SHEET_ID` y `GOOGLE_SERVICE_ACCOUNT_JSON` si quieres persistencia en Google Sheets además del Dashboard Streamlit.
 3. ¡Ya está! Los workflows incluidos se encargan solos de todo:
-   - **`daily_market_tracker.yml` (Cada mañana):** Extrae los ~550 jugadores de LaLiga, entrena las predicciones, ejecuta `AutopilotRunner` enviándote tu Email HTML y guarda el resumen en `resultats/diari_ultim.md`.
-   - **`pre_market_close_sniper.yml` (06:57 Madrid):** Dispara las pujas diferidas de `Pujas_Recamara` justo antes del cierre de mercado de las 07:00 y guarda el resultado en `resultats/sniper_ultim.md`.
-   - **`tactical_pulse.yml` (Pulso dinámico de jornada + ejecución manual):** Vigila gratis el calendario real de LaLiga cada 30 min en horario de partidos (`09–20 UTC`) y dispara revisiones rápidas (`<12s`) en **3 momentos clave**:
+   - **`1. 🌅 Ciclo Matinal Completo (~90 min)` (`daily_market_tracker.yml`):** Extrae los ~550 jugadores de LaLiga, entrena las predicciones, ejecuta `AutopilotRunner` enviándote tu Email HTML y guarda el resumen en `resultats/diari_ultim.md`.
+   - **`2. 🎯 Sniper Cierre Mercado (06:57)` (`pre_market_close_sniper.yml`):** Dispara las pujas diferidas de `Pujas_Recamara` justo antes del cierre de mercado de las 07:00 y guarda el resultado en `resultats/sniper_ultim.md`.
+   - **`3. ⚡ Lanzar Agente Rápido (~2 min) y Pulso de Jornada` (`tactical_pulse.yml`):** En manual re-ejecuta el trabajo matinal (`MORNING_FULL`) en ~2 min usando Google Sheets + Biwenger en vivo (sin la descarga de 90 min) y permite aprobar/rechazar órdenes `SEMI_AUTO`. En automático vigila el calendario real de LaLiga cada 30 min (`09–20 UTC`) y dispara revisiones rápidas en **3 momentos clave**:
      1. **45 min antes del bloqueo de cláusulas** (`-48h` del primer partido).
      2. **2,5h antes del primer partido** (garantía absoluta de `saldo >= 0 €` para no hacer un cero).
      3. **45 min antes del primer partido** (guardia anti-lesiones de última hora en el once titular).
-     También incluye el botón manual (`workflow_dispatch`) para lanzar el entrenador o aprobar/rechazar órdenes `SEMI_AUTO`.
-   - **`muse_ask.yml` (Buzón interactivo para el agente Muse):** Crea y fija un Issue titulado **`💬 Chat Muse — Fantasy Champion`** con la etiqueta **`muse-chat`**. Cuando Muse (o tú) comenta una pregunta en ese Issue, la Action responde en ~20–35s como comentario Markdown con datos en vivo de Biwenger y deja copia en `resultats/ultim.md` (100% solo lectura + directivas de memoria, sin ejecuciones accidentales).
+   - **`4. 💬 Preguntar al Agente — Muse (<30s)` (`muse_ask.yml`):** Crea y fija un Issue titulado **`💬 Chat Muse — Fantasy Champion`** con la etiqueta **`muse-chat`**. Cuando Muse (o tú) comenta una pregunta en ese Issue, la Action responde en ~20–35s como comentario Markdown con datos en vivo de Biwenger y deja copia en `resultats/ultim.md` (100% solo lectura + directivas de memoria, sin ejecuciones accidentales).
 
 ---
 

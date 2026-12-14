@@ -1,4 +1,4 @@
-name: Daily Biwenger Market, Predictions & Morning Autopilot (v3)
+name: "1. 🌅 Ciclo Matinal Completo (~90 min · Datos + ML + Agente)"
 
 on:
   # 1. Disparador externo exacto sin retraso desde Cron-job.org (POST /dispatches)
@@ -10,6 +10,11 @@ on:
     inputs:
       autopilot_mode:
         description: 'Modo Autopilot al finalizar extracción (FULL_AUTO, SEMI_AUTO, DRY_RUN)'
+        type: choice
+        options:
+          - 'FULL_AUTO'
+          - 'SEMI_AUTO'
+          - 'DRY_RUN'
         required: false
         default: 'FULL_AUTO'
 
