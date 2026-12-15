@@ -1,15 +1,15 @@
 # 📋 Resumen Diario — Dani SR (AZ Finance)
 
-- **Actualizado:** `2026-12-15 11:51:59 CET`
+- **Actualizado:** `2026-12-15 11:56:09 CET`
 - **Jornada / Fase:** `J17` · `OPEN_TRADING` · Modo `FULL_AUTO`
-- **Caja inicial:** `19,967,699 €` → **Caja proyectada:** `19,967,699 €` (✅ Solvente)
-- **Once Óptimo MILP:** `4-3-3` (**45.0 xP**)
+- **Caja inicial:** `3,967,699 €` → **Caja proyectada:** `3,967,699 €` (✅ Solvente)
+- **Once Óptimo MILP:** `4-3-3` (**49.1 xP**)
 
 ## ⚽ Alineación Titular
 - **GK:** Remiro (4.4)
 - **DF:** Juan Iglesias (5.7), Suazo (5.1), Bartra (4.9), Castrín (4.3)
 - **MF:** Kochorashvili (4.2), Rubén García (4.0)
-- **FW:** Raphinha (8.0), Mariano (4.2), Fer Niño (4.2)
+- **FW:** Adeyemi (8.4), Raphinha (8.0), Mariano (4.2)
 
 ## 💸 Movimientos del Plan
 - **Pujas de mercado:** 0
