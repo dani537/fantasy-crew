@@ -3515,6 +3515,392 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
         self.assertIn("resultats/ultim.md", ma_txt)
         self.assertIn("muse-chat", ma_txt)
 
+    def test_empty_gk_emergency_clause_rescue_and_bench_funding(self):
+        """
+        Regression test for live 2026-12-17 Remiro clausulazo (0 GKs, 8.37M cash, 23m to 48h lock):
+          1. ClauseSniper normal mode keeps ratio cap <= 2.20, while Emergency GK mode rescues 2.5x-4.0x
+             starting GKs (ignoring backups, 5d-locked GKs, and absurd >4.2x ratios).
+          2. PortfolioOptimizer detects empty GK slot with only backup GKs on today's Computer market,
+             rescues AT MOST ONE rival starting GK (Radu 8.76M @ 3.0x), and auto-schedules minimal bench
+             funding sale (Diego Rico 717k) so Guardrails approves with positive projected cash (+329k).
+          3. PortfolioOptimizer does NOT panic-clause a 3x rival GK if today's Computer market already
+             offers an affordable starting GK.
+          4. AutopilotRunner in PRE_CLAUSE_LOCK + FULL_AUTO executes bench funding sale BEFORE pay_clause,
+             recomputes full 11-player XI with the rescued GK, syncs lineup, and clears empty_gk_alert.
+          5. AutopilotRunner in SEMI_AUTO does NOT prematurely sell the bench player while the clause is
+             queued for human approval, and flags empty_gk_alert=True.
+        """
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from src.tools.strategy_engine.clause_sniper import ClauseSniper
+        from src.tools.strategy_engine.portfolio_optimizer import PortfolioOptimizer
+        from src.tools.strategy_engine.autopilot import AutopilotRunner
+        from src.tools.coach_analytic.guardrails import validate_autopilot_plan_v2
+
+        # Build 12-player outfield squad (0 GKs — exact post-Remiro-clausulazo state)
+        sq_rows = []
+        xp_rows = []
+        # 5 DFs (4 XI + bench Diego Rico id=5678)
+        df_specs = [(23840, "Juan Iglesias", 4_780_000, 5.7), (38194, "Suazo", 3_890_000, 5.1), (1125, "Bartra", 5_750_000, 4.9), (38072, "Castrin", 2_100_000, 4.3), (5678, "Diego Rico", 730_000, 1.8)]
+        for pid, nm, pr, xpv in df_specs:
+            sq_rows.append({"player_id": pid, "nombre": nm, "posicion": "Defensa", "equipo": "E1", "propietario_liga": "Dani SR", "precio": pr, "subida_24h": -10_000 if pid == 5678 else 20_000, "estado": "ok", "clausula_actual": int(pr * 2.2), "media_puntos": xpv})
+            xp_rows.append({"player_id": pid, "nombre": nm, "best_line": "DF", "natural_pos": "DF", "valid_lines": "DF", "xp_best": xpv, "xp_healthy": xpv, "xp_DF": xpv, "p_start": 0.40 if pid == 5678 else 0.90, "p_start_healthy": 0.40 if pid == 5678 else 0.90, "is_available": True})
+        # 3 MFs
+        for pid, nm, pr, xpv in [(29184, "Barrios", 8_230_000, 4.6), (37733, "Kochorashvili", 1_290_000, 4.2), (1602, "Ruben Garcia", 2_700_000, 4.0)]:
+            sq_rows.append({"player_id": pid, "nombre": nm, "posicion": "Centrocampista", "equipo": "E2", "propietario_liga": "Dani SR", "precio": pr, "subida_24h": 0, "estado": "ok", "clausula_actual": int(pr * 2.0), "media_puntos": xpv})
+            xp_rows.append({"player_id": pid, "nombre": nm, "best_line": "MF", "natural_pos": "MF", "valid_lines": "MF", "xp_best": xpv, "xp_healthy": xpv, "xp_MF": xpv, "p_start": 0.90, "p_start_healthy": 0.90, "is_available": True})
+        # 4 FWs (3 XI + bench Fer Nino)
+        for pid, nm, pr, xpv in [(42557, "Adeyemi", 7_570_000, 8.4), (26930, "Raphinha", 26_000_000, 8.0), (5697, "Mariano", 2_860_000, 4.2), (21132, "Fer Nino", 3_750_000, 3.5)]:
+            sq_rows.append({"player_id": pid, "nombre": nm, "posicion": "Delantero", "equipo": "E3", "propietario_liga": "Dani SR", "precio": pr, "subida_24h": 0, "estado": "ok", "clausula_actual": int(pr * 2.0), "media_puntos": xpv})
+            xp_rows.append({"player_id": pid, "nombre": nm, "best_line": "FW", "natural_pos": "FW", "valid_lines": "FW", "xp_best": xpv, "xp_healthy": xpv, "xp_FW": xpv, "p_start": 0.90, "p_start_healthy": 0.90, "is_available": True})
+
+        # Rival GKs + Backup Computer GK + Troll-ratio GK + 5d-locked GK
+        rival_gks_rows = [
+            {"player_id": 37600, "nombre": "Radu", "posicion": "Portero", "equipo": "Celta", "propietario_liga": "Tri Tranquils", "precio": 2_920_000, "subida_24h": 20_000, "estado": "ok", "clausula_actual": 8_760_000, "media_puntos": 5.12},
+            {"player_id": 17021, "nombre": "Unai Simon", "posicion": "Portero", "equipo": "Athletic", "propietario_liga": "Solvency FCST_v80", "precio": 3_720_000, "subida_24h": -10_000, "estado": "ok", "clausula_actual": 10_000_000, "media_puntos": 4.62},
+            {"player_id": 17482, "nombre": "Dituro", "posicion": "Portero", "equipo": "Elche", "propietario_liga": "SCR United", "precio": 2_950_000, "subida_24h": 0, "estado": "ok", "clausula_actual": 16_000_000, "media_puntos": 4.10},  # 5.42x -> blocked
+            {"player_id": 7003, "nombre": "Remiro", "posicion": "Portero", "equipo": "Real Sociedad", "propietario_liga": "Palancas FC", "precio": 2_450_000, "subida_24h": 10_000, "estado": "ok", "clausula_actual": 9_180_000, "media_puntos": 4.19},  # 5d-locked
+            {"player_id": 31228, "nombre": "Marrero", "posicion": "Portero", "equipo": "Real Sociedad", "propietario_liga": "Mercado", "precio": 350_000, "subida_24h": 0, "estado": "ok", "clausula_actual": 0, "media_puntos": 1.0},  # backup on Computer market
+            {"player_id": 99001, "nombre": "BackupRivalGK", "posicion": "Portero", "equipo": "Malaga", "propietario_liga": "Palancas FC", "precio": 150_000, "subida_24h": 0, "estado": "ok", "clausula_actual": 337_500, "media_puntos": 0.0},
+        ]
+        rival_gks_xp = [
+            {"player_id": 37600, "nombre": "Radu", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 5.12, "xp_healthy": 5.12, "xp_GK": 5.12, "p_start": 0.95, "p_start_healthy": 0.95, "is_available": True},
+            {"player_id": 17021, "nombre": "Unai Simon", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 4.62, "xp_healthy": 4.62, "xp_GK": 4.62, "p_start": 0.95, "p_start_healthy": 0.95, "is_available": True},
+            {"player_id": 17482, "nombre": "Dituro", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 4.10, "xp_healthy": 4.10, "xp_GK": 4.10, "p_start": 0.90, "p_start_healthy": 0.90, "is_available": True},
+            {"player_id": 7003, "nombre": "Remiro", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 4.19, "xp_healthy": 4.19, "xp_GK": 4.19, "p_start": 0.95, "p_start_healthy": 0.95, "is_available": True},
+            {"player_id": 31228, "nombre": "Marrero", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 0.60, "xp_healthy": 0.60, "xp_GK": 0.60, "p_start": 0.10, "p_start_healthy": 0.10, "is_available": True},
+            {"player_id": 99001, "nombre": "BackupRivalGK", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 0.20, "xp_healthy": 0.20, "xp_GK": 0.20, "p_start": 0.05, "p_start_healthy": 0.05, "is_available": True},
+        ]
+
+        sq_df = pd.DataFrame(sq_rows)
+        mkt_df = pd.DataFrame(sq_rows + rival_gks_rows)
+        xp_df = pd.DataFrame(xp_rows + rival_gks_xp)
+        efr_map = {int(r["player_id"]): float(r["subida_24h"]) * 2.4 for r in (sq_rows + rival_gks_rows)}
+
+        # 1. ClauseSniper: normal mode blocks 3.0x GK; emergency mode rescues Radu & Unai Simon (not Dituro 5.4x, Remiro locked, or BackupRivalGK)
+        sniper = ClauseSniper(policy="VALUE_COMPOUND_VORP", rules=LeagueRulesEngine.load(), league_ratio_cap=2.25)
+        normal_cands = sniper.scan_offensive_targets(
+            df_market_today=mkt_df, xp_table=xp_df, efr_map=efr_map,
+            my_manager_name="Dani SR", my_current_xi_floor_by_pos={"GK": 0.0, "DF": 4.3, "MF": 4.0, "FW": 4.2},
+            locked_player_ids={7003}, max_budget=12_000_000, idle_cash_eur=8_372_526, clauses_open=True,
+        )
+        self.assertEqual(normal_cands, [], "Normal snipe mode must still respect ratio cap <= 2.25")
+
+        emerg_cands = sniper.scan_offensive_targets(
+            df_market_today=mkt_df, xp_table=xp_df, efr_map=efr_map,
+            my_manager_name="Dani SR", my_current_xi_floor_by_pos={"GK": 0.0, "DF": 4.3, "MF": 4.0, "FW": 4.2},
+            locked_player_ids={7003}, max_budget=6_000_000, idle_cash_eur=8_372_526, clauses_open=True,
+            emergency_positions={"GK"}, emergency_max_budget=10_500_000, remaining_rounds=22,
+        )
+        emerg_pids = [c["player_id"] for c in emerg_cands]
+        self.assertEqual(emerg_pids[0], 37600, "Radu (8.76M, 5.12 xP) must rank #1 among emergency GKs")
+        self.assertIn(17021, emerg_pids, "Unai Simon (10M, -10k tick) must remain eligible in emergency mode")
+        self.assertNotIn(7003, emerg_pids, "5d-locked Remiro must NEVER be targeted")
+        self.assertNotIn(17482, emerg_pids, "5.42x Dituro must be filtered by 4.20x sanity cap")
+        self.assertNotIn(99001, emerg_pids, "Non-starting backup GK must NEVER be targeted")
+        self.assertEqual(emerg_cands[0]["snipe_type"], "EMERGENCY_GK_RESCUE")
+        self.assertTrue(emerg_cands[0]["is_emergency_rescue"])
+
+        # 2. PortfolioOptimizer: empty GK + backup-only market + 8.37M cash + 717k Diego Rico offer -> clauses Radu + funds via Diego Rico
+        cal_df = pd.DataFrame([{"jornada_num": 17, "part_int": 1, "fecha_hora": "2026-12-19 13:00:00", "estado_partido": "pending", "round_id": 4915}])
+        # 2026-12-19 13:00 UTC == 14:00 CET -> clause lock is 2026-12-17 14:00 CET; test at 13:37 CET (0.38h to lock)
+        phase_lock = LeagueRulesEngine.load().resolve_round_phase(cal_df, now_ts=pd.Timestamp("2026-12-17 13:37:00"))
+        self.assertTrue(phase_lock.clauses_open)
+        self.assertTrue(phase_lock.in_pre_clause_lock_window)
+
+        backup_only_listings = pd.DataFrame([
+            {"player_id": 31228, "jugador": "Marrero", "seller_name": "Mercado", "precio_mercado_dia": 350_000, "ask_price": 350_000}
+        ])
+        opt = PortfolioOptimizer(rules=LeagueRulesEngine.load())
+        plan = opt.generate_daily_plan(
+            current_date="2026-12-17",
+            my_manager_name="Dani SR",
+            current_cash=8_372_526.0,
+            squad_df=sq_df,
+            df_market_all=mkt_df,
+            market_listings_df=backup_only_listings,
+            xp_table=xp_df,
+            efr_map=efr_map,
+            active_offers_map={5678: 717_100.0, 21132: 3_787_000.0},
+            clause_locked_ids={7003},
+            phase_ctx=phase_lock,
+            df_calendar=cal_df,
+            allow_routine_sales=False,
+        )
+        self.assertEqual(len(plan["clause_snipes"]), 1, "Must rescue AT MOST ONE emergency GK")
+        self.assertEqual(plan["clause_snipes"][0]["player_id"], 37600)
+        self.assertTrue(plan["clause_snipes"][0]["is_emergency_rescue"])
+        fund_sales = [s for s in plan["solvency_sales"] if s.get("reason") == "EMERGENCY_GK_CLAUSE_FUNDING"]
+        self.assertEqual([s["player_id"] for s in fund_sales], [5678], "Must sell cheapest bench offer (Diego Rico) to fund Radu")
+
+        val_res = validate_autopilot_plan_v2(
+            plan=plan,
+            squad_value=float(sq_df["precio"].sum()),
+            unlocked_collateral=float(plan.get("top_k_liquid_collateral", 5_000_000)),
+            auto_execute_important_sales=True,
+            auto_execute_clauses=True,
+        )
+        self.assertEqual([c["player_id"] for c in val_res["approved_plan"]["clause_snipes"]], [37600])
+        self.assertEqual(int(round(val_res["projected_cash"])), 8_372_526 + 717_100 - 8_760_000)
+
+        # 3. PortfolioOptimizer: if a starting GK IS on today's Computer market, do NOT panic-clause a 3x rival GK
+        free_starter_row = {"player_id": 38405, "nombre": "Odysseas", "posicion": "Portero", "equipo": "Sevilla", "propietario_liga": "Mercado", "precio": 1_890_000, "subida_24h": 10_000, "estado": "ok", "clausula_actual": 0, "media_puntos": 4.2}
+        free_starter_xp = {"player_id": 38405, "nombre": "Odysseas", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 4.2, "xp_healthy": 4.2, "xp_GK": 4.2, "p_start": 0.90, "p_start_healthy": 0.90, "is_available": True}
+        mkt_with_free_gk = pd.concat([mkt_df, pd.DataFrame([free_starter_row])], ignore_index=True)
+        xp_with_free_gk = pd.concat([xp_df, pd.DataFrame([free_starter_xp])], ignore_index=True)
+        listings_with_free_gk = pd.DataFrame([
+            {"player_id": 38405, "jugador": "Odysseas", "seller_name": "Mercado", "precio_mercado_dia": 1_890_000, "ask_price": 1_890_000}
+        ])
+        plan_free = opt.generate_daily_plan(
+            current_date="2026-12-17",
+            my_manager_name="Dani SR",
+            current_cash=8_372_526.0,
+            squad_df=sq_df,
+            df_market_all=mkt_with_free_gk,
+            market_listings_df=listings_with_free_gk,
+            xp_table=xp_with_free_gk,
+            efr_map={**efr_map, 38405: 24_000.0},
+            active_offers_map={5678: 717_100.0},
+            clause_locked_ids={7003},
+            phase_ctx=phase_lock,
+            df_calendar=cal_df,
+        )
+        self.assertEqual(plan_free["clause_snipes"], [], "Must NOT panic-clause 3x rival GK when Computer market has a starter GK")
+        self.assertIn(38405, [b["player_id"] for b in plan_free["market_bids"]])
+
+        # 4 & 5. AutopilotRunner E2E during PRE_CLAUSE_LOCK: FULL_AUTO sells bench -> clauses Radu -> syncs 11-player XI;
+        #        SEMI_AUTO queues Radu WITHOUT prematurely selling Diego Rico and flags empty_gk_alert=True.
+        def _run_ap(mode_name: str):
+            with tempfile.TemporaryDirectory() as tmp:
+                dbp = os.path.join(tmp, f"gk_{mode_name}.db")
+                ap = AutopilotRunner(mode=mode_name, db_path=dbp, dry_run=False, today_date="2026-12-17", trigger_phase="PRE_CLAUSE_LOCK", use_live_delta=False)
+                ap.memory = StrategyMemoryLedger(db_path=dbp, sync_sheets=False)
+                ap.view = MagicMock()
+                ap.view.df_calendar = cal_df
+                ap.view.get_past_match_reports.return_value = pd.DataFrame()
+                ap.view.get_calendar_causal.return_value = cal_df
+                ap.view.get_comuniate_for_round.return_value = pd.DataFrame()
+                ap.view.get_past_bids.return_value = pd.DataFrame()
+                ap.view.get_manager_snapshots.return_value = pd.DataFrame()
+
+                fake_ctx = {
+                    "date": "2026-12-17", "team_name": "Dani SR", "team_id": 9878097, "league_name": "AZ Finance", "league_id": 1643248,
+                    "current_cash": 8_372_526.0, "pending_round_bonus": {}, "pending_round_bonus_eur": 0.0, "is_solvent": True,
+                    "standings_snapshot": {"my_rank": 10, "total_managers": 15, "my_points": 693, "leader_points": 880, "second_points": 840, "podium_points": 800, "rounds_settled": 16, "my_net_worth": 78_000_000, "leader_net_worth": 110_000_000},
+                    "squad_df": sq_df, "market_today_df": mkt_df, "listings_df": backup_only_listings,
+                    "offers_map": {5678: 717_100.0, 21132: 3_787_000.0},
+                    "offer_id_by_pid": {5678: 1056592457, 21132: 912702005},
+                    "offers_meta_by_pid": {}, "rival_incoming_offers": [], "incoming_counter_offers": [], "outgoing_bids": [],
+                    "available_max_bid": 26_557_526, "committed_bids_eur": 0, "league_bulletin": {},
+                    "currently_listed_pids": {5678, 21132},
+                    "manager_id_by_name": {"Tri Tranquils": 9960368, "Solvency FCST_v80": 12638598},
+                    "sell_locked_ids": set(), "clause_locked_ids": {7003}, "owned_players_meta": {},
+                    "phase_ctx": phase_lock, "target_jornada_num": 17, "is_kickoff_day": False, "days_to_kickoff": 2,
+                    "indebted_rivals": set(), "league_median_max_bid": 15_000_000.0, "max_rival_pp": 25_000_000.0,
+                    "directives": {"untouchable_ids": set(), "force_sell_ids": set(), "blacklist_buy_ids": set(), "priority_target_ids": set()},
+                    "recent_sold_ids": set(), "is_live_api": True, "comuniate_refreshed_records": [], "comuniate_refreshed_jornada": None,
+                }
+                with patch.object(ap, "load_active_context", return_value=fake_ctx), \
+                     patch.object(ap.xp_engine, "compute_xp_table", return_value=xp_df), \
+                     patch("src.tools.strategy_engine.autopilot.CausalEFRPredictor.predict_efr_72h_and_shocks", return_value=(efr_map, {})), \
+                     patch("src.tools.strategy_engine.autopilot.BiwengerMarketActions") as m_act, \
+                     patch("src.tools.strategy_engine.autopilot.LLMStrategicSupervisor.evaluate_or_reuse", return_value={"triggered": False, "llm_called": False, "overrides": {}}):
+                    m_act.return_value.accept_offer.return_value = {"status": "OK"}
+                    m_act.return_value.pay_clause.return_value = {"status": "OK", "player_id": 37600}
+                    m_act.return_value.set_lineup.return_value = {"status": "OK"}
+                    summary = ap.execute_cycle(generate_briefing=False, send_notifications=False)
+                return summary, m_act.return_value
+
+        sum_full, act_full = _run_ap("FULL_AUTO")
+        act_full.accept_offer.assert_called_once_with(1056592457)
+        act_full.pay_clause.assert_called_once_with(player_id=37600, amount=8_760_000, owner_user_id=9960368)
+        act_full.set_lineup.assert_called_once()
+        synced_xi = act_full.set_lineup.call_args.kwargs["ordered_player_ids"]
+        self.assertEqual(len(synced_xi), 11, "Rescued XI must have all 11 starters")
+        self.assertIn(37600, synced_xi, "Radu must be placed in the synced XI")
+        self.assertNotIn(5678, synced_xi)
+        self.assertEqual(int(round(sum_full["projected_cash"])), 329_626)
+        self.assertFalse(sum_full["empty_gk_alert"])
+
+        sum_semi, act_semi = _run_ap("SEMI_AUTO")
+        act_semi.accept_offer.assert_not_called()
+        act_semi.pay_clause.assert_not_called()
+        self.assertEqual(len(sum_semi["pending_decisions"]), 1)
+        self.assertEqual(sum_semi["pending_decisions"][0]["player_id"], 37600)
+        self.assertTrue(sum_semi["empty_gk_alert"])
+
+    def test_formation_aware_universal_empty_slot_rescue_and_pre_lock_window(self):
+        """
+        Verifies generalized formation-aware empty-slot rescue across ALL positions:
+          1. Formation shifts (e.g. 4-3-3 -> 3-4-3) and multiposition players prevent false alarms.
+          2. Unfillable outfield slots (0 FWs, <3 DFs, or 3-3-3 9-outfielder squad) rescue ONLY
+             the exact position(s) that reduce empty slots, stopping immediately once XI reaches 11.
+          3. GK empty slot strictly outranks outfield empty slot (tier 5 > tier 4) when budget fits 1.
+          4. Exact Hall's-theorem bench funding allows selling a surplus 6th DF to fund a missing FW
+             (6-4-0 -> 5-4-1 = 10 outfielders), while blocking any sale that would keep slots empty.
+          5. Hardened 60m PRE_CLAUSE_LOCK window covers 0.02h..1.00h before lock (and rejects 1.75h).
+        """
+        from src.tools.strategy_engine.portfolio_optimizer import (
+            PortfolioOptimizer,
+            compute_unfillable_xi_emergency_slots,
+        )
+        from src.tools.strategy_engine.xp_model import ExpectedPointsEngine
+
+        xp_eng = ExpectedPointsEngine()
+
+        def _make_sq_xp(spec_list):
+            pos_es = {"GK": "Portero", "DF": "Defensa", "MF": "Centrocampista", "FW": "Delantero"}
+            sq_r, xp_r = [], []
+            for pid, pos, pr, xpv in spec_list:
+                sq_r.append({
+                    "player_id": pid, "nombre": f"{pos}_{pid}", "posicion": pos_es[pos], "equipo": "E1",
+                    "propietario_liga": "Dani SR", "precio": pr, "subida_24h": 0, "estado": "ok",
+                    "clausula_actual": int(pr * 2.0), "media_puntos": xpv,
+                })
+                xp_r.append({
+                    "player_id": pid, "nombre": f"{pos}_{pid}", "best_line": pos, "natural_pos": pos,
+                    "valid_lines": pos, "xp_best": xpv, "xp_healthy": xpv, f"xp_{pos}": xpv,
+                    "p_start": 0.90, "p_start_healthy": 0.90, "is_available": True,
+                })
+            return pd.DataFrame(sq_r), pd.DataFrame(xp_r), {r["player_id"]: r for r in xp_r}
+
+        # 1A. 1 GK + 3 DF + 4 MF + 3 FW (covered via 3-4-3 shift) -> 0 empty slots!
+        sq_shift, xp_shift, xidx_shift = _make_sq_xp(
+            [(91001, "GK", 3_000_000, 4.5)]
+            + [(91010 + i, "DF", 3_000_000, 4.5) for i in range(3)]
+            + [(91020 + i, "MF", 3_000_000, 4.5) for i in range(4)]
+            + [(91030 + i, "FW", 3_000_000, 4.5) for i in range(3)]
+        )
+        d_shift = compute_unfillable_xi_emergency_slots(sq_shift, xp_eng, xidx_shift)
+        self.assertEqual(d_shift["total_empty_slots"], 0)
+        self.assertEqual(d_shift["emergency_positions"], set())
+
+        # 1B. 1 GK + 5 DF + 4 MF + 0 FW -> ONLY FW fills the 10th slot!
+        sq_nofw, xp_nofw, xidx_nofw = _make_sq_xp(
+            [(91001, "GK", 3_000_000, 4.5)]
+            + [(91010 + i, "DF", 3_000_000, 4.5) for i in range(5)]
+            + [(91020 + i, "MF", 3_000_000, 4.5) for i in range(4)]
+        )
+        d_nofw = compute_unfillable_xi_emergency_slots(sq_nofw, xp_eng, xidx_nofw)
+        self.assertEqual(d_nofw["outfield_empty_count"], 1)
+        self.assertEqual(d_nofw["emergency_positions"], {"FW"})
+
+        # 1C. 1 GK + 2 DF + 5 MF + 3 FW -> ONLY DF fills (min DF is 3)!
+        sq_2df, xp_2df, xidx_2df = _make_sq_xp(
+            [(91001, "GK", 3_000_000, 4.5)]
+            + [(91010 + i, "DF", 3_000_000, 4.5) for i in range(2)]
+            + [(91020 + i, "MF", 3_000_000, 4.5) for i in range(5)]
+            + [(91030 + i, "FW", 3_000_000, 4.5) for i in range(3)]
+        )
+        d_2df = compute_unfillable_xi_emergency_slots(sq_2df, xp_eng, xidx_2df)
+        self.assertEqual(d_2df["outfield_empty_count"], 1)
+        self.assertEqual(d_2df["emergency_positions"], {"DF"})
+
+        # 1C2. Multipos DF/MF covers the 3rd DF slot -> 0 empty slots!
+        xp_eng_mp = ExpectedPointsEngine()
+        xp_eng_mp.multipos_map[91020] = ["DF", "MF"]
+        d_2df_mp = compute_unfillable_xi_emergency_slots(sq_2df, xp_eng_mp, xidx_2df)
+        self.assertEqual(d_2df_mp["outfield_empty_count"], 0)
+        self.assertEqual(d_2df_mp["emergency_positions"], set())
+
+        # 1D. 1 GK + 3 DF + 3 MF + 3 FW (9 outfielders) -> DF or MF fills, NOT FW (max FW is 3)!
+        sq_333, xp_333, xidx_333 = _make_sq_xp(
+            [(91001, "GK", 3_000_000, 4.5)]
+            + [(91010 + i, "DF", 3_000_000, 4.5) for i in range(3)]
+            + [(91020 + i, "MF", 3_000_000, 4.5) for i in range(3)]
+            + [(91030 + i, "FW", 3_000_000, 4.5) for i in range(3)]
+        )
+        d_333 = compute_unfillable_xi_emergency_slots(sq_333, xp_eng, xidx_333)
+        self.assertEqual(d_333["outfield_empty_count"], 1)
+        self.assertEqual(d_333["emergency_positions"], {"DF", "MF"})
+
+        # 2. Optimizer E2E: Rival pool with 2.6x DF/MF/FW starters + 3.8x troll FW + 3.0x GK
+        cal_df = pd.DataFrame([{"jornada_num": 17, "part_int": 1, "fecha_hora": "2026-12-19 13:00:00", "estado_partido": "pending", "round_id": 4915}])
+        phase_lock = LeagueRulesEngine.load().resolve_round_phase(cal_df, now_ts=pd.Timestamp("2026-12-17 13:50:00"))
+        rival_rows = [
+            {"player_id": 91701, "nombre": "RivalDF", "posicion": "Defensa", "equipo": "E2", "propietario_liga": "Rival1", "precio": 2_500_000, "subida_24h": 0, "estado": "ok", "clausula_actual": 6_500_000, "media_puntos": 4.6},   # 2.60x
+            {"player_id": 91702, "nombre": "RivalMF", "posicion": "Centrocampista", "equipo": "E2", "propietario_liga": "Rival2", "precio": 2_600_000, "subida_24h": 0, "estado": "ok", "clausula_actual": 6_800_000, "media_puntos": 4.7},  # 2.62x
+            {"player_id": 91703, "nombre": "RivalFW", "posicion": "Delantero", "equipo": "E2", "propietario_liga": "Rival3", "precio": 3_000_000, "subida_24h": 0, "estado": "ok", "clausula_actual": 7_800_000, "media_puntos": 5.0},  # 2.60x
+            {"player_id": 91704, "nombre": "TrollFW", "posicion": "Delantero", "equipo": "E2", "propietario_liga": "Rival4", "precio": 2_000_000, "subida_24h": 0, "estado": "ok", "clausula_actual": 7_600_000, "media_puntos": 5.2},  # 3.80x > 3.00x cap
+            {"player_id": 91705, "nombre": "RivalGK", "posicion": "Portero", "equipo": "E2", "propietario_liga": "Rival5", "precio": 2_900_000, "subida_24h": 0, "estado": "ok", "clausula_actual": 8_700_000, "media_puntos": 5.1},  # 3.00x
+        ]
+        rival_xp = [
+            {"player_id": 91701, "nombre": "RivalDF", "best_line": "DF", "natural_pos": "DF", "valid_lines": "DF", "xp_best": 4.6, "xp_healthy": 4.6, "xp_DF": 4.6, "p_start": 0.90, "p_start_healthy": 0.90, "is_available": True},
+            {"player_id": 91702, "nombre": "RivalMF", "best_line": "MF", "natural_pos": "MF", "valid_lines": "MF", "xp_best": 4.7, "xp_healthy": 4.7, "xp_MF": 4.7, "p_start": 0.90, "p_start_healthy": 0.90, "is_available": True},
+            {"player_id": 91703, "nombre": "RivalFW", "best_line": "FW", "natural_pos": "FW", "valid_lines": "FW", "xp_best": 5.0, "xp_healthy": 5.0, "xp_FW": 5.0, "p_start": 0.92, "p_start_healthy": 0.92, "is_available": True},
+            {"player_id": 91704, "nombre": "TrollFW", "best_line": "FW", "natural_pos": "FW", "valid_lines": "FW", "xp_best": 5.2, "xp_healthy": 5.2, "xp_FW": 5.2, "p_start": 0.92, "p_start_healthy": 0.92, "is_available": True},
+            {"player_id": 91705, "nombre": "RivalGK", "best_line": "GK", "natural_pos": "GK", "valid_lines": "GK", "xp_best": 5.1, "xp_healthy": 5.1, "xp_GK": 5.1, "p_start": 0.95, "p_start_healthy": 0.95, "is_available": True},
+        ]
+        opt = PortfolioOptimizer(rules=LeagueRulesEngine.load())
+
+        # 2A. Formation shift covers squad -> ZERO emergency clauses!
+        plan_shift = opt.generate_daily_plan(
+            current_date="2026-12-17", my_manager_name="Dani SR", current_cash=12_000_000.0,
+            squad_df=sq_shift, df_market_all=pd.concat([sq_shift, pd.DataFrame(rival_rows)], ignore_index=True),
+            market_listings_df=pd.DataFrame(), xp_table=pd.concat([xp_shift, pd.DataFrame(rival_xp)], ignore_index=True),
+            efr_map={}, phase_ctx=phase_lock, df_calendar=cal_df, allow_routine_sales=False,
+        )
+        self.assertEqual(plan_shift["clause_snipes"], [], "3-4-3 shift covers squad -> must NOT fire emergency clauses")
+
+        # 2B. 0 FWs (5 DF + 4 MF + 0 FW) -> rescues RivalFW (2.60x), blocks TrollFW (3.80x), ignores DF/MF
+        plan_nofw = opt.generate_daily_plan(
+            current_date="2026-12-17", my_manager_name="Dani SR", current_cash=9_000_000.0,
+            squad_df=sq_nofw, df_market_all=pd.concat([sq_nofw, pd.DataFrame(rival_rows)], ignore_index=True),
+            market_listings_df=pd.DataFrame(), xp_table=pd.concat([xp_nofw, pd.DataFrame(rival_xp)], ignore_index=True),
+            efr_map={}, phase_ctx=phase_lock, df_calendar=cal_df, allow_routine_sales=False,
+        )
+        self.assertEqual([c["player_id"] for c in plan_nofw["clause_snipes"]], [91703])
+        self.assertEqual(plan_nofw["clause_snipes"][0]["regime"], "EMERGENCY_SLOT_RESCUE")
+
+        # 2C. 3-3-3 (9 outfielders) -> rescues EXACTLY ONE of {DF, MF} and stops (never buys both!)
+        plan_333 = opt.generate_daily_plan(
+            current_date="2026-12-17", my_manager_name="Dani SR", current_cash=15_000_000.0,
+            squad_df=sq_333, df_market_all=pd.concat([sq_333, pd.DataFrame(rival_rows)], ignore_index=True),
+            market_listings_df=pd.DataFrame(), xp_table=pd.concat([xp_333, pd.DataFrame(rival_xp)], ignore_index=True),
+            efr_map={}, phase_ctx=phase_lock, df_calendar=cal_df, allow_routine_sales=False,
+        )
+        self.assertEqual(len(plan_333["clause_snipes"]), 1)
+        self.assertIn(plan_333["clause_snipes"][0]["player_id"], (91701, 91702))
+
+        # 2D. BOTH 0 GK and 0 FW with 9.0M cash (only enough for 1!) -> GK MUST win over FW (tier 5 > tier 4)
+        sq_no_gk_fw, xp_no_gk_fw, _ = _make_sq_xp(
+            [(91010 + i, "DF", 3_000_000, 4.5) for i in range(5)]
+            + [(91020 + i, "MF", 3_000_000, 4.5) for i in range(4)]
+        )
+        plan_prio = opt.generate_daily_plan(
+            current_date="2026-12-17", my_manager_name="Dani SR", current_cash=9_000_000.0,
+            squad_df=sq_no_gk_fw, df_market_all=pd.concat([sq_no_gk_fw, pd.DataFrame(rival_rows)], ignore_index=True),
+            market_listings_df=pd.DataFrame(), xp_table=pd.concat([xp_no_gk_fw, pd.DataFrame(rival_xp)], ignore_index=True),
+            efr_map={}, phase_ctx=phase_lock, df_calendar=cal_df, allow_routine_sales=False,
+        )
+        self.assertEqual([c["player_id"] for c in plan_prio["clause_snipes"]], [91705], "GK rescue must strictly outrank FW rescue")
+
+        # 2E. 6 DF + 4 MF + 0 FW with 7.0M cash + 1.0M waiting offer on 6th bench DF -> sells 6th DF to fund RivalFW (7.8M)!
+        sq_640, xp_640, _ = _make_sq_xp(
+            [(91001, "GK", 3_000_000, 4.5)]
+            + [(91010 + i, "DF", 3_000_000, 4.5) for i in range(5)]
+            + [(91019, "DF", 1_000_000, 1.5)]  # 6th bench DF
+            + [(91020 + i, "MF", 3_000_000, 4.5) for i in range(4)]
+        )
+        plan_640 = opt.generate_daily_plan(
+            current_date="2026-12-17", my_manager_name="Dani SR", current_cash=7_000_000.0,
+            squad_df=sq_640, df_market_all=pd.concat([sq_640, pd.DataFrame(rival_rows)], ignore_index=True),
+            market_listings_df=pd.DataFrame(), xp_table=pd.concat([xp_640, pd.DataFrame(rival_xp)], ignore_index=True),
+            efr_map={}, active_offers_map={91019: 1_000_000.0},
+            phase_ctx=phase_lock, df_calendar=cal_df, allow_routine_sales=False,
+        )
+        self.assertEqual([c["player_id"] for c in plan_640["clause_snipes"]], [91703])
+        self.assertEqual(
+            [s["player_id"] for s in plan_640["solvency_sales"] if s.get("reason") == "EMERGENCY_SLOT_CLAUSE_FUNDING"],
+            [91019],
+        )
+
+        # 3. Hardened 60m PRE_CLAUSE_LOCK window (13:05 and 13:58:30 both inside; 12:15 outside)
+        rules_l = LeagueRulesEngine.load()
+        self.assertTrue(rules_l.resolve_round_phase(cal_df, now_ts=pd.Timestamp("2026-12-17 13:05:00")).in_pre_clause_lock_window)
+        self.assertTrue(rules_l.resolve_round_phase(cal_df, now_ts=pd.Timestamp("2026-12-17 13:58:30")).in_pre_clause_lock_window)
+        self.assertFalse(rules_l.resolve_round_phase(cal_df, now_ts=pd.Timestamp("2026-12-17 12:15:00")).in_pre_clause_lock_window)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,6 +56,108 @@ VALID_OUTFIELD_FORMATIONS = frozenset({
     (5, 4, 1),
 })
 
+_OUTFIELD_SUBSETS = (
+    frozenset(),
+    frozenset({"DF"}),
+    frozenset({"MF"}),
+    frozenset({"FW"}),
+    frozenset({"DF", "MF"}),
+    frozenset({"DF", "FW"}),
+    frozenset({"MF", "FW"}),
+    frozenset({"DF", "MF", "FW"}),
+)
+
+
+def _max_fillable_outfield_slots(player_line_sets: List[Set[str]]) -> int:
+    """
+    Exact Max-Flow Min-Cut (Hall's theorem) maximum number of fillable outfield Starting-XI
+    slots (0..10) across all 7 official Biwenger formations, accounting for multiposition players.
+    """
+    if not player_line_sets:
+        return 0
+    cap = {
+        sub: sum(1 for vls in player_line_sets if bool(vls & sub))
+        for sub in _OUTFIELD_SUBSETS
+    }
+    best = 0
+    for d_df, d_mf, d_fw in VALID_OUTFIELD_FORMATIONS:
+        dem = {"DF": d_df, "MF": d_mf, "FW": d_fw}
+        filled = min(
+            cap[sub] + sum(dem[ln] for ln in ("DF", "MF", "FW") if ln not in sub)
+            for sub in _OUTFIELD_SUBSETS
+        )
+        if filled > best:
+            best = filled
+            if best == 10:
+                return 10
+    return best
+
+
+def compute_unfillable_xi_emergency_slots(
+    squad_df: pd.DataFrame,
+    xp_engine: ExpectedPointsEngine,
+    xp_idx: Dict[int, Dict[str, Any]],
+    npv_by_pid: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Detects structurally unfillable Starting-XI slots AFTER exhausting all 7 legal Biwenger
+    formations and multiposition flexibility.
+
+    - GK is strictly single-slot (no formation shift can cover 0 GKs -> highest criticality).
+    - Outfield positions (`DF`, `MF`, `FW`) ONLY trigger an emergency when NO legal formation
+      can field 10 outfielders (e.g., 0 FWs, <3 DFs, <3 MFs, or <10 playable outfielders).
+      If a formation shift (e.g. 4-3-3 -> 3-4-3) covers a lost player, empty count is 0.
+    - A physically owned player unavailable for >= 2 rounds (`missed_rounds_est >= 2`) is
+      treated as unplayable; a 1-round suspension does not trigger panic 3x-MV clausing.
+    """
+    owned_gks: List[int] = []
+    playable_gks: List[int] = []
+    playable_outfield_sets: List[Set[str]] = []
+
+    if squad_df is not None and not squad_df.empty:
+        sq_pids = squad_df["player_id"].tolist()
+        sq_pos = squad_df["posicion"].tolist() if "posicion" in squad_df.columns else [""] * len(sq_pids)
+        for raw_pid, pos_s in zip(sq_pids, sq_pos):
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            if pid <= 0:
+                continue
+            vls = xp_engine.get_valid_lines(pid, pos_s)
+            xinfo = xp_idx.get(pid) or {}
+            is_avail = bool(xinfo.get("is_available", True))
+            missed_rnds = int((npv_by_pid or {}).get(pid, {}).get("missed_rounds_est", 0) or 0)
+            is_playable = is_avail or (missed_rnds < 2)
+
+            if "GK" in vls:
+                owned_gks.append(pid)
+                if is_playable:
+                    playable_gks.append(pid)
+            out_vls = vls & {"DF", "MF", "FW"}
+            if out_vls and is_playable:
+                playable_outfield_sets.append(out_vls)
+
+    gk_empty = (len(owned_gks) == 0) or (len(playable_gks) == 0)
+    cur_outfield_filled = _max_fillable_outfield_slots(playable_outfield_sets)
+    outfield_empty_count = max(0, 10 - cur_outfield_filled)
+
+    emergency_positions: Set[str] = set()
+    if gk_empty:
+        emergency_positions.add("GK")
+    if outfield_empty_count > 0:
+        for pos in ("DF", "MF", "FW"):
+            if _max_fillable_outfield_slots(playable_outfield_sets + [{pos}]) > cur_outfield_filled:
+                emergency_positions.add(pos)
+
+    return {
+        "total_empty_slots": (1 if gk_empty else 0) + outfield_empty_count,
+        "gk_empty": gk_empty,
+        "outfield_empty_count": outfield_empty_count,
+        "playable_outfield_sets": playable_outfield_sets,
+        "emergency_positions": emergency_positions,
+    }
+
 
 def compute_formation_flexible_xi_floor(lineup_slots: List[Dict[str, Any]]) -> Dict[str, float]:
     """
@@ -830,7 +932,7 @@ class PortfolioOptimizer:
 
         # Compute realistic bench backup xP per line (`GK`, `DF`, `MF`, `FW`)
         bench_xp_by_line: Dict[str, float] = {"GK": 0.0, "DF": 2.2, "MF": 2.4, "FW": 2.2}
-        if sq_pids and allow_routine_sales:
+        if sq_pids and (allow_routine_sales or eff_clauses_open):
             b_vals_map: Dict[str, List[float]] = {ln: [] for ln in LINES}
             for pid, pos_s in zip(sq_pids, sq_pos):
                 if pid in core_xi_ids:
@@ -848,7 +950,7 @@ class PortfolioOptimizer:
         theses_rows: List[Dict[str, Any]] = []
 
         # Evaluate Asset Role & Multi-Round Hold-vs-Sell NPV for every owned player
-        if sq_pids and allow_routine_sales:
+        if sq_pids and (allow_routine_sales or eff_clauses_open):
             pt_shadow = max(65_000.0, float(self.rules.bonus_per_point_eur) * 1.7, eff_pt_val)
             for pid, pos_s, nom_s, eq_s, est_s, pr_raw, sub_raw, cl_raw, acq_s, pc_raw in zip(
                 sq_pids, sq_pos, sq_nom, sq_eq, sq_est, sq_pr, sq_sub, sq_cl, sq_acq, sq_pc
@@ -1415,7 +1517,18 @@ class PortfolioOptimizer:
         bid_candidates: List[Dict[str, Any]] = []
         pre_close_backup_pool: List[Dict[str, Any]] = []
         prio_pos = {str(p).upper() for p in (posture_mods.extra.get("priority_positions") or [])}
-        need_gk_emergency = (xi_floor_by_pos.get("GK", 0.0) <= 1.2)
+        emerg_xi_diag = compute_unfillable_xi_emergency_slots(
+            squad_df=final_sq,
+            xp_engine=self.xp_engine,
+            xp_idx=xp_idx,
+            npv_by_pid=npv_by_pid,
+        )
+        has_gk_in_xi = any(str(s.get("linea", "")).upper() == "GK" for s in (milp_sol.get("lineup_slots") or []))
+        need_gk_emergency = bool(emerg_xi_diag["gk_empty"]) or (not has_gk_in_xi) or (xi_floor_by_pos.get("GK", 0.0) <= 1.2)
+        gk_slot_empty = bool(emerg_xi_diag["gk_empty"]) or (not has_gk_in_xi)
+        raw_emergency_positions: Set[str] = set(emerg_xi_diag["emergency_positions"])
+        if gk_slot_empty:
+            raw_emergency_positions.add("GK")
         if hard_open_slots > 0 and safe_acquisition_budget >= 150_000 and market_listings_df is not None and not market_listings_df.empty:
             # Fast market column lookup (avoids full df_market_all to_dict('index') & iterrows)
             mkt_pids = df_market_all["player_id"].tolist()
@@ -1473,11 +1586,13 @@ class PortfolioOptimizer:
                     continue
                 is_rival = seller not in ("Mercado", "Libre", "None", "nan", "")
 
-                best_ln = str(xp_info.get("best_line", xp_info.get("natural_pos", "MF")))
+                best_ln = str(xp_info.get("best_line", xp_info.get("natural_pos", "MF"))).upper()
                 cand_xp_best = float(xp_info.get("xp_best", 0.0))
                 delta_xp = max(0.0, cand_xp_best - xi_floor_by_pos.get(best_ln, 3.2))
                 if need_gk_emergency and best_ln == "GK" and cand_xp_best >= 2.2:
-                    delta_xp = max(delta_xp, cand_xp_best + 2.0)
+                    delta_xp = max(delta_xp, cand_xp_best + 2.5)
+                elif best_ln in raw_emergency_positions and cand_xp_best >= 2.2:
+                    delta_xp = max(delta_xp, cand_xp_best + 1.8)
                 if pid in priority_buys:
                     delta_xp += 0.45
                 elif best_ln in prio_pos and delta_xp >= 0.20:
@@ -1598,6 +1713,113 @@ class PortfolioOptimizer:
                 bid_candidates.append(cand_item)
 
         # 3B. Evaluate Surgical Scarcity Clause Snipes (`clause_budget` computed before 3A)
+        #     Universal Emergency Empty-Slot Clause Rescue (GK highest priority + any unfillable DF/MF/FW slot
+        #     that NO legal formation shift or multiposition can cover!):
+        #     When clauses are open, today's Computer market does NOT already offer an affordable starter to cover
+        #     the missing slot(s), and clauses lock soon (<= 26h or <= 2d to KO), unlock 100% cash + instant
+        #     non-XI bench firm offers to rescue starter(s) cleanly instead of taking -4 pts/round.
+        market_starter_gk_found = False
+        market_starter_outfield_vlines: List[Set[str]] = []
+        seen_mkt_st_pids: Set[int] = set()
+        for b in (bid_candidates + pre_close_backup_pool):
+            b_pid = int(b.get("player_id") or 0)
+            if b_pid <= 0 or b_pid in seen_mkt_st_pids:
+                continue
+            if str(b.get("seller") or "Mercado").strip() not in ("Mercado", "Libre", "", "None"):
+                continue
+            b_xp = float(b.get("xp_best", 0.0))
+            b_ps = float((xp_idx.get(b_pid) or {}).get("p_start", 0.0))
+            if b_xp < 2.2 or b_ps < 0.70:
+                continue
+            seen_mkt_st_pids.add(b_pid)
+            b_vls = self.xp_engine.get_valid_lines(b_pid)
+            b_pos = str(b.get("position") or "").upper()
+            if "GK" in b_vls or b_pos == "GK":
+                market_starter_gk_found = True
+            b_out = (b_vls & {"DF", "MF", "FW"}) or ({b_pos} if b_pos in ("DF", "MF", "FW") else set())
+            if b_out:
+                market_starter_outfield_vlines.append(b_out)
+
+        base_outfield_sets: List[Set[str]] = list(emerg_xi_diag["playable_outfield_sets"])
+        outfield_filled_base = _max_fillable_outfield_slots(base_outfield_sets)
+        outfield_filled_with_market = _max_fillable_outfield_slots(base_outfield_sets + market_starter_outfield_vlines)
+
+        hrs_to_clause_lock = (
+            float(phase_ctx.hours_to_clause_lock)
+            if phase_ctx is not None
+            else float(eff_days_to_kickoff) * 24.0
+        )
+        in_emergency_clause_window = bool(eff_clauses_open and (hrs_to_clause_lock <= 26.0 or eff_days_to_kickoff <= 2))
+        emergency_clause_positions: Set[str] = set()
+        if in_emergency_clause_window:
+            if gk_slot_empty and not market_starter_gk_found:
+                emergency_clause_positions.add("GK")
+            if outfield_filled_with_market < 10:
+                for pos_o in ("DF", "MF", "FW"):
+                    if _max_fillable_outfield_slots(base_outfield_sets + [{pos_o}]) > outfield_filled_base:
+                        emergency_clause_positions.add(pos_o)
+        trigger_emergency_slot_clause = bool(emergency_clause_positions)
+
+        # Build eligible instant bench funding offers (non-XI, non-core, non-untouchable, non-sell-locked)
+        eligible_emerg_funding: List[Dict[str, Any]] = []
+        playable_outfield_by_pid: Dict[int, Set[str]] = {}
+        pre_xi_ids = {int(x) for x in (milp_sol.get("lineup_ids") or [])}
+        if trigger_emergency_slot_clause and not final_sq.empty:
+            fs_pids = final_sq["player_id"].tolist()
+            fs_pos = final_sq["posicion"].tolist() if "posicion" in final_sq.columns else [""] * len(fs_pids)
+            fs_nom = final_sq["nombre"].tolist() if "nombre" in final_sq.columns else [""] * len(fs_pids)
+            fs_pr = final_sq["precio"].tolist() if "precio" in final_sq.columns else [150_000] * len(fs_pids)
+            for fpid, fpos, fnom, fpr in zip(fs_pids, fs_pos, fs_nom, fs_pr):
+                fpid_i = int(fpid)
+                fxp = xp_idx.get(fpid_i) or {}
+                f_avail = bool(fxp.get("is_available", False))
+                f_missed = int(npv_by_pid.get(fpid_i, {}).get("missed_rounds_est", 0) or 0)
+                f_playable = f_avail or (f_missed < 2)
+                f_vlines = self.xp_engine.get_valid_lines(fpid_i, fpos)
+                f_out_vls = f_vlines & {"DF", "MF", "FW"}
+                if f_playable and f_out_vls:
+                    playable_outfield_by_pid[fpid_i] = f_out_vls
+                if (
+                    fpid_i in locked_sell
+                    or fpid_i in untouchables
+                    or fpid_i in pre_xi_ids
+                    or fpid_i not in remaining_offers
+                    or float(remaining_offers.get(fpid_i, 0.0)) <= 0.0
+                ):
+                    continue
+                f_role = role_by_pid.get(fpid_i, "BENCH_PATCH")
+                if f_role == "FRANCHISE_CORE":
+                    continue
+                f_price = safe_num(fpr, 150_000.0)
+                f_offer = float(remaining_offers[fpid_i])
+                f_xp_h = float(fxp.get("xp_healthy", fxp.get("xp_best", 0.0)))
+                eligible_emerg_funding.append({
+                    "player_id": fpid_i,
+                    "nombre": str(fnom or f"ID {fpid_i}"),
+                    "role": f_role,
+                    "market_price": f_price,
+                    "offer_amt": f_offer,
+                    "offer_pct": (f_offer - f_price) / max(f_price, 1.0),
+                    "xp_healthy": f_xp_h,
+                    "is_available": f_avail,
+                    "valid_lines": f_vlines,
+                })
+            _emerg_role_ord = {"BENCH_PATCH": 0, "SPECULATIVE_FLIP": 1, "STRUCTURAL_STARTER": 2}
+            eligible_emerg_funding.sort(
+                key=lambda x: (_emerg_role_ord.get(x["role"], 1), x["xp_healthy"], -x["offer_pct"])
+            )
+
+        emergency_bench_funding_pool = sum(float(x["offer_amt"]) for x in eligible_emerg_funding)
+        emergency_max_credit_bid = float(max_official_credit_bid) + sum(
+            max(0.0, float(x["offer_amt"]) - float(self.credit_limit_ratio) * float(x["market_price"]))
+            for x in eligible_emerg_funding
+        )
+        emergency_clause_budget = (
+            min(emergency_max_credit_bid, max(0.0, working_cash + emergency_bench_funding_pool))
+            if trigger_emergency_slot_clause
+            else 0.0
+        )
+
         clause_targets = self.clause_sniper.scan_offensive_targets(
             df_market_today=df_market_all,
             xp_table=xp_table,
@@ -1619,6 +1841,8 @@ class PortfolioOptimizer:
             remaining_rounds=max(1, 38 - current_jn + 1),
             macro_phase=str(macro_ctx.get("phase", "")),
             points_weight_mult=float(posture_mods.points_weight_mult),
+            emergency_positions=(emergency_clause_positions if trigger_emergency_slot_clause else None),
+            emergency_max_budget=(emergency_clause_budget if trigger_emergency_slot_clause else None),
         )
 
         clause_actions: List[Dict[str, Any]] = []
@@ -1639,6 +1863,7 @@ class PortfolioOptimizer:
                 "expected_surplus": float(ct["net_alpha_eur"]),
                 "score_per_euro": float(ct["alpha_roi"]),
                 "regime": ct["snipe_type"],
+                "is_emergency_rescue": bool(ct.get("is_emergency_rescue", False)),
                 "win_prob_est": 1.0,
                 "requires_human_approval": True,
             })
@@ -1646,11 +1871,16 @@ class PortfolioOptimizer:
         # 3C. Joint Hierarchical Allocation
         def _acq_tier_key(x: Dict[str, Any]) -> Tuple[int, float]:
             dx = float(x.get("delta_xp_xi", 0.0))
-            is_empty_pos = (xi_floor_by_pos.get(x["position"], 3.0) <= 0.1) or (need_gk_emergency and x["position"] == "GK")
+            pos_x = str(x.get("position") or "").upper()
+            is_empty_pos = (pos_x in raw_emergency_positions) or (xi_floor_by_pos.get(pos_x, 3.0) <= 0.1) or (need_gk_emergency and pos_x == "GK")
             reg = str(x.get("regime", ""))
             is_prio = int(x["player_id"]) in priority_buys
 
-            if is_empty_pos:
+            if x.get("is_emergency_rescue"):
+                # GK empty slot is strictly highest priority (single-slot, no formation workaround),
+                # followed by unfillable outfield slots (DF/MF/FW when no formation shift can cover).
+                tier = 5 if pos_x == "GK" else 4
+            elif is_empty_pos:
                 tier = 3
             elif is_prio or dx >= 0.65 or reg in ("STAR_UNDERCLAUSED_SNIPE", "VORP_ELITE_SNIPE", "MICRO_BREAKOUT_SNIPE") or (reg == "CORE_XI_UPGRADE" and dx >= 0.35):
                 tier = 2
@@ -1678,23 +1908,116 @@ class PortfolioOptimizer:
         rem_slots = open_roster_slots
         rem_hard_slots = hard_open_slots
         seen_acq_pids: Set[int] = set()
+        spent_clause_cash = 0.0
+        rescued_gk_done = not ("GK" in emergency_clause_positions)
+        live_outfield_by_pid: Dict[int, Set[str]] = dict(playable_outfield_by_pid)
+        added_emerg_outfield_sets: List[Set[str]] = []
 
         for acq in combined_acqs:
-            if rem_hard_slots <= 0 or rem_budget < 150_000:
+            is_emerg_cl = (acq["action_type"] == "CLAUSE_SNIPE" and bool(acq.get("is_emergency_rescue")))
+            if not is_emerg_cl and (rem_hard_slots <= 0 or rem_budget < 150_000):
                 break
             acq_tier = _acq_tier_key(acq)[0]
             # Once soft roster target is full, still permit high-conviction XI upgrades / clauses (`tier >= 2`) up to hard cap
-            if rem_slots <= 0 and acq_tier < 2:
+            if not is_emerg_cl and rem_slots <= 0 and acq_tier < 2:
                 continue
             pid = int(acq["player_id"])
             if pid in seen_acq_pids:
                 continue
             amt = float(acq["amount"])
 
-            if acq["action_type"] == "CLAUSE_SNIPE":
+            if is_emerg_cl:
+                pos_e = str(acq.get("position") or "GK").upper()
+                if len(selected_clauses) >= 2:
+                    continue
+                if pos_e == "GK":
+                    if rescued_gk_done:
+                        continue
+                    cur_out_sets = list(live_outfield_by_pid.values()) + added_emerg_outfield_sets
+                    cur_out_filled = _max_fillable_outfield_slots(cur_out_sets)
+                else:
+                    cur_out_sets = list(live_outfield_by_pid.values()) + added_emerg_outfield_sets
+                    cur_out_filled = _max_fillable_outfield_slots(cur_out_sets)
+                    if cur_out_filled >= 10:
+                        continue
+                    cand_vls_e = (self.xp_engine.get_valid_lines(pid) & {"DF", "MF", "FW"}) or {pos_e}
+                    if _max_fillable_outfield_slots(cur_out_sets + [cand_vls_e]) <= cur_out_filled:
+                        continue
+
+                rem_emerg_cash = working_cash - spent_clause_cash
+                shortfall = max(0.0, amt - rem_emerg_cash)
+                needs_slot_free = (rem_hard_slots <= 0)
+                picked_funding: List[Dict[str, Any]] = []
+                sim_raised = 0.0
+                sim_mb_delta = 0.0
+                if shortfall > 0.0 or needs_slot_free:
+                    sim_out_map = dict(live_outfield_by_pid)
+                    cand_out_add = [] if pos_e == "GK" else [(self.xp_engine.get_valid_lines(pid) & {"DF", "MF", "FW"}) or {pos_e}]
+                    for fc in eligible_emerg_funding:
+                        fpid_c = int(fc["player_id"])
+                        if fpid_c in sold_ids:
+                            continue
+                        # Exact Hall's-theorem guard: selling `fc` must NEVER worsen fillable outfield slots!
+                        test_map = {k: v for k, v in sim_out_map.items() if k != fpid_c}
+                        test_sets = list(test_map.values()) + added_emerg_outfield_sets + cand_out_add
+                        after_filled = _max_fillable_outfield_slots(test_sets)
+                        if pos_e == "GK":
+                            if after_filled < cur_out_filled:
+                                continue
+                        else:
+                            if after_filled <= cur_out_filled:
+                                continue
+                        picked_funding.append(fc)
+                        sim_out_map = test_map
+                        sim_raised += float(fc["offer_amt"])
+                        sim_mb_delta += float(fc["offer_amt"]) - float(self.credit_limit_ratio) * float(fc["market_price"])
+                        if sim_raised >= shortfall and (rem_hard_slots + len(picked_funding)) >= 1:
+                            break
+                if (rem_emerg_cash + sim_raised) < (amt - 0.5) or (rem_hard_slots + len(picked_funding)) <= 0:
+                    continue
+                if amt > (max_official_credit_bid - spent_clause_cash + sim_mb_delta):
+                    continue
+                # Commit minimal bench funding sales required to execute the emergency slot clause solvently
+                fund_reason = "EMERGENCY_GK_CLAUSE_FUNDING" if pos_e == "GK" else "EMERGENCY_SLOT_CLAUSE_FUNDING"
+                for fc in picked_funding:
+                    fpid_s = int(fc["player_id"])
+                    solvency_sales.append({
+                        "player_id": fpid_s,
+                        "nombre": fc["nombre"],
+                        "sale_price": int(round(fc["offer_amt"])),
+                        "market_price": int(round(fc["market_price"])),
+                        "offer_premium_pct": round(fc["offer_pct"] * 100.0, 2),
+                        "asset_role": fc["role"],
+                        "reason": fund_reason,
+                        "linked_clause_pid": pid,
+                        "requires_human_approval": False,
+                    })
+                    sold_ids.add(fpid_s)
+                    live_outfield_by_pid.pop(fpid_s, None)
+                    working_cash += float(fc["offer_amt"])
+                    max_official_credit_bid += float(fc["offer_amt"]) - float(self.credit_limit_ratio) * float(fc["market_price"])
+                    rem_budget += float(fc["offer_amt"])
+                    rem_slots += 1
+                    rem_hard_slots += 1
+                if picked_funding:
+                    final_sq = sq[~sq["player_id"].isin(sold_ids)].copy() if not sq.empty else pd.DataFrame()
+                    eligible_emerg_funding = [fc for fc in eligible_emerg_funding if fc["player_id"] not in sold_ids]
+                selected_clauses.append(acq)
+                spent_clause_cash += amt
+                if pos_e == "GK":
+                    rescued_gk_done = True
+                else:
+                    added_emerg_outfield_sets.append((self.xp_engine.get_valid_lines(pid) & {"DF", "MF", "FW"}) or {pos_e})
+                rem_clause_budget = max(0.0, rem_clause_budget - amt)
+                rem_budget = max(0.0, rem_budget - amt)
+                rem_slots -= 1
+                rem_hard_slots -= 1
+                seen_acq_pids.add(pid)
+            elif acq["action_type"] == "CLAUSE_SNIPE":
                 if len(selected_clauses) >= 2 or amt > rem_clause_budget or amt > rem_budget:
                     continue
                 selected_clauses.append(acq)
+                spent_clause_cash += amt
                 rem_clause_budget -= amt
                 rem_budget -= amt
                 rem_slots -= 1

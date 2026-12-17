@@ -4,7 +4,7 @@ on:
   # Trigger automático en GitHub Actions + compatible con Cron-job.org (`repository_dispatch`) y ejecución manual:
   #   - Sale rápido y con 0 llamadas a Biwenger cuando no hay ventana activa.
   #   - Cubre automáticamente las 3 ventanas reales de jornada (`Partidos_Calendario`):
-  #       1) T_kickoff - 48h  -> PRE_CLAUSE_LOCK (ventana de 42 min antes del cierre de cláusulas)
+  #       1) T_kickoff - 48h  -> PRE_CLAUSE_LOCK (ventana de 60 min antes del cierre de cláusulas; duerme hasta T-3m)
   #       2) T_kickoff - 2.5h -> PRE_KICKOFF_SOLVENCY (garantía saldo >= 0€ para no puntuar 0)
   #       3) T_kickoff - 45m  -> FINAL_LINEUP_GUARD (guardia anti-lesión/sanción de última hora del XI MILP)
   #   - Optimizado al horario real de inicios de partido en LaLiga (14:00–21:30 Madrid => 09:15–20:45 UTC cada 30 min = 24 runs/día).
@@ -54,7 +54,7 @@ permissions:
 jobs:
   tactical-pulse:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: 📥 Checkout Repository

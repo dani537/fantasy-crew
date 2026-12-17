@@ -809,7 +809,7 @@ class AutopilotRunner:
             compute_pre_close_ladders=(self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT")),
             pending_round_bonus_eur=float(ctx.get("pending_round_bonus_eur") or 0.0),
             pending_bonus_expected_payout_ts=(ctx.get("pending_round_bonus") or {}).get("expected_payout_ts"),
-            allow_routine_sales=(not is_solvency_only_phase and not is_lineup_only_phase),
+            allow_routine_sales=(not is_solvency_only_phase and not is_lineup_only_phase and not is_clause_window_phase),
             allow_solvency_sales=(not is_lineup_only_phase),
         )
 
@@ -826,7 +826,14 @@ class AutopilotRunner:
                 _amt_pre = float(_c_pre.get("amount") or 0.0)
                 _mp_pre = float(_c_pre.get("market_price") or _amt_pre or 1.0)
                 _rat_pre = float(_c_pre.get("clause_ratio") or (_amt_pre / max(1.0, _mp_pre)))
-                _ultra_pre = (_rat_pre <= 1.35 and float(_c_pre.get("delta_xp_xi", 0.0)) >= 2.0)
+                _is_emerg_pre = bool(
+                    _c_pre.get("is_emergency_rescue")
+                    or str(_c_pre.get("regime") or "") in ("EMERGENCY_GK_RESCUE", "EMERGENCY_SLOT_RESCUE")
+                )
+                _ultra_pre = (
+                    (_rat_pre <= 1.35 and float(_c_pre.get("delta_xp_xi", 0.0)) >= 2.0)
+                    or (_is_emerg_pre and float(phase_ctx.hours_to_clause_lock) <= 18.0)
+                )
                 if not _ultra_pre:
                     try:
                         deferred_clause_pids.add(int(_c_pre["player_id"]))
@@ -913,85 +920,131 @@ class AutopilotRunner:
         executed_routine_sales: List[Dict[str, Any]] = []
         credit_ratio = float(getattr(self.rules, "credit_limit_ratio", 0.25) or 0.0)
 
-        # 5A. Pre-Kickoff Solvency Sales
+        # Pre-compute dynamic autonomous clause cap so Step 5A knows whether any emergency slot funding
+        # bench sale is linked to an emergency clause that will actually execute autonomously in Step 5C.
+        _EMERG_FUNDING_REASONS = ("EMERGENCY_GK_CLAUSE_FUNDING", "EMERGENCY_SLOT_CLAUSE_FUNDING")
+        _EMERG_CLAUSE_REGIMES = ("EMERGENCY_GK_RESCUE", "EMERGENCY_SLOT_RESCUE")
+        net_equity = max(0.0, float(ctx["current_cash"]) + squad_val)
+        dyn_clause_cap = min(
+            StrategySettings.AUTONOMOUS_CLAUSE_HARD_CAP_EUR,
+            max(StrategySettings.AUTONOMOUS_CLAUSE_MAX_EUR, int(net_equity * StrategySettings.AUTONOMOUS_CLAUSE_MAX_PCT)),
+        )
+        exec_emerg_clause_pids: Set[int] = set()
+        if (
+            self.trigger_phase in ("MORNING_FULL", "POST_ROUND_SETTLEMENT", "PRE_CLAUSE_LOCK")
+            and (self.mode == "FULL_AUTO" or self.dry_run)
+        ):
+            for _ec in approved_plan.get("clause_snipes", []):
+                _is_em = bool(_ec.get("is_emergency_rescue") or str(_ec.get("regime") or "") in _EMERG_CLAUSE_REGIMES)
+                if not _is_em:
+                    continue
+                _epid = int(_ec.get("player_id") or 0)
+                _eamt = int(_ec.get("amount") or 0)
+                _esel = str(_ec.get("seller", "") or "")
+                _euid = int(mgr_id_map.get(_esel, 0) or mgr_id_map_ci.get(_esel.strip().lower(), 0))
+                if (
+                    _epid > 0
+                    and _epid not in deferred_clause_pids
+                    and _eamt <= dyn_clause_cap
+                    and (_euid > 0 or self.dry_run)
+                ):
+                    exec_emerg_clause_pids.add(_epid)
+
+        # 5A. Pre-Kickoff Solvency Sales + Emergency Slot Clause Funding Sales (also active in PRE_CLAUSE_LOCK!)
         is_solvency_emergency = (
             phase_ctx.must_be_solvent_now
             and StrategySettings.FRIDAY_EMERGENCY_SOLVENCY
             and ctx["current_cash"] < 0
         )
+        all_solv_plan = list(approved_plan.get("solvency_sales", []))
+        normal_solv_plan = [s for s in all_solv_plan if str(s.get("reason") or "") not in _EMERG_FUNDING_REASONS]
+        emerg_funding_plan = [
+            s for s in all_solv_plan
+            if str(s.get("reason") or "") in _EMERG_FUNDING_REASONS
+            and exec_emerg_clause_pids
+            and (int(s.get("linked_clause_pid") or 0) in exec_emerg_clause_pids or int(s.get("linked_clause_pid") or 0) == 0)
+        ]
+
+        solv_candidates: List[Dict[str, Any]] = []
+        extra_solv_from_routine: List[Dict[str, Any]] = []
         if not is_lineup_only_phase and not is_clause_window_phase:
             if self.mode == "FULL_AUTO" or (self.mode == "SEMI_AUTO" and is_solvency_emergency) or self.dry_run:
-                solv_candidates = list(approved_plan.get("solvency_sales", []))
+                solv_candidates.extend(normal_solv_plan)
                 # Defense-in-depth: if PRE_KICKOFF_SOLVENCY received routine_sales (e.g. mocked plan) while still in debt,
                 # include them as solvency rescue so we NEVER enter kickoff negative!
-                extra_solv_from_routine: List[Dict[str, Any]] = []
                 if is_solvency_only_phase and ctx["current_cash"] < 0:
                     solv_pids_seen = {int(x.get("player_id") or 0) for x in solv_candidates}
                     for rs in approved_plan.get("routine_sales", []):
                         if int(rs.get("player_id") or 0) not in solv_pids_seen:
                             extra_solv_from_routine.append(rs)
-                for s in solv_candidates:
-                    try:
-                        pid = int(s["player_id"])
-                        oid = int(offer_id_map.get(pid, pid if self.dry_run else 0))
-                        if oid > 0:
-                            res = market_actions.accept_offer(oid)
-                            if self._is_action_succeeded(res):
-                                sp_f = float(s.get("sale_price", 0) or 0)
-                                vm_f = float(s.get("market_price", sp_f) or sp_f)
-                                executed_sales_cash_gain += sp_f
-                                executed_sales_vm_sold += vm_f
-                                executed_sales_max_bid_delta += (sp_f - credit_ratio * vm_f)
-                                executed_solvency_sales.append(s)
-                            if self._is_live_action_executed(res):
-                                sold_pids_now.add(pid)
-                            execution_results.append({
-                                "type": "SOLVENCY_SALE",
-                                "target": s["nombre"],
-                                "player_id": pid,
-                                "amount": int(s.get("sale_price", 0) or 0),
-                                "res": res,
-                            })
-                    except Exception as e:
-                        execution_results.append({
-                            "type": "SOLVENCY_SALE",
-                            "target": s.get("nombre", str(s)),
-                            "player_id": int(s.get("player_id") or 0),
-                            "amount": int(s.get("sale_price", 0) or 0),
-                            "res": {"status": "ERROR", "detail": str(e)},
-                        })
-                for s in extra_solv_from_routine:
-                    if float(ctx["current_cash"]) + executed_sales_cash_gain >= 0.0:
-                        break
-                    try:
-                        pid = int(s["player_id"])
-                        oid = int(offer_id_map.get(pid, pid if self.dry_run else 0))
-                        if oid > 0:
-                            res = market_actions.accept_offer(oid)
-                            if self._is_action_succeeded(res):
-                                sp_f = float(s.get("sale_price", 0) or 0)
-                                vm_f = float(s.get("market_price", sp_f) or sp_f)
-                                executed_sales_cash_gain += sp_f
-                                executed_sales_vm_sold += vm_f
-                                executed_sales_max_bid_delta += (sp_f - credit_ratio * vm_f)
-                                executed_solvency_sales.append(s)
-                            if self._is_live_action_executed(res):
-                                sold_pids_now.add(pid)
-                            execution_results.append({
-                                "type": "SOLVENCY_SALE",
-                                "target": s["nombre"],
-                                "player_id": pid,
-                                "amount": int(s.get("sale_price", 0) or 0),
-                                "res": res,
-                            })
-                    except Exception as e:
-                        execution_results.append({
-                            "type": "SOLVENCY_SALE",
-                            "target": s.get("nombre", str(s)),
-                            "player_id": int(s.get("player_id") or 0),
-                            "amount": int(s.get("sale_price", 0) or 0),
-                            "res": {"status": "ERROR", "detail": str(e)},
-                        })
+            if emerg_funding_plan:
+                solv_seen_e = {int(x.get("player_id") or 0) for x in solv_candidates}
+                solv_candidates.extend([s for s in emerg_funding_plan if int(s.get("player_id") or 0) not in solv_seen_e])
+        elif is_clause_window_phase and emerg_funding_plan:
+            solv_candidates.extend(emerg_funding_plan)
+
+        for s in solv_candidates:
+            try:
+                pid = int(s["player_id"])
+                oid = int(offer_id_map.get(pid, pid if self.dry_run else 0))
+                if oid > 0:
+                    res = market_actions.accept_offer(oid)
+                    if self._is_action_succeeded(res):
+                        sp_f = float(s.get("sale_price", 0) or 0)
+                        vm_f = float(s.get("market_price", sp_f) or sp_f)
+                        executed_sales_cash_gain += sp_f
+                        executed_sales_vm_sold += vm_f
+                        executed_sales_max_bid_delta += (sp_f - credit_ratio * vm_f)
+                        executed_solvency_sales.append(s)
+                    if self._is_live_action_executed(res):
+                        sold_pids_now.add(pid)
+                    execution_results.append({
+                        "type": "SOLVENCY_SALE",
+                        "target": s["nombre"],
+                        "player_id": pid,
+                        "amount": int(s.get("sale_price", 0) or 0),
+                        "res": res,
+                    })
+            except Exception as e:
+                execution_results.append({
+                    "type": "SOLVENCY_SALE",
+                    "target": s.get("nombre", str(s)),
+                    "player_id": int(s.get("player_id") or 0),
+                    "amount": int(s.get("sale_price", 0) or 0),
+                    "res": {"status": "ERROR", "detail": str(e)},
+                })
+        for s in extra_solv_from_routine:
+            if float(ctx["current_cash"]) + executed_sales_cash_gain >= 0.0:
+                break
+            try:
+                pid = int(s["player_id"])
+                oid = int(offer_id_map.get(pid, pid if self.dry_run else 0))
+                if oid > 0:
+                    res = market_actions.accept_offer(oid)
+                    if self._is_action_succeeded(res):
+                        sp_f = float(s.get("sale_price", 0) or 0)
+                        vm_f = float(s.get("market_price", sp_f) or sp_f)
+                        executed_sales_cash_gain += sp_f
+                        executed_sales_vm_sold += vm_f
+                        executed_sales_max_bid_delta += (sp_f - credit_ratio * vm_f)
+                        executed_solvency_sales.append(s)
+                    if self._is_live_action_executed(res):
+                        sold_pids_now.add(pid)
+                    execution_results.append({
+                        "type": "SOLVENCY_SALE",
+                        "target": s["nombre"],
+                        "player_id": pid,
+                        "amount": int(s.get("sale_price", 0) or 0),
+                        "res": res,
+                    })
+            except Exception as e:
+                execution_results.append({
+                    "type": "SOLVENCY_SALE",
+                    "target": s.get("nombre", str(s)),
+                    "player_id": int(s.get("player_id") or 0),
+                    "amount": int(s.get("sale_price", 0) or 0),
+                    "res": {"status": "ERROR", "detail": str(e)},
+                })
 
         # 5B. Routine Sales vs Important Sales (Human-Gated in SEMI_AUTO!)
         if not is_lineup_only_phase and not is_solvency_only_phase and not is_clause_window_phase:
@@ -1056,11 +1109,6 @@ class AutopilotRunner:
         #   - FULL_AUTO: Autonomous up to `min(HARD_CAP_25M, max(6M, 45% Net Equity))` when solvent,
         #     respecting `clause_timing_mode` (IMMEDIATE | PRE_LOCK_SURGICAL | HYBRID).
         high_value_clause_alerts: List[Dict[str, Any]] = []
-        net_equity = max(0.0, float(ctx["current_cash"]) + squad_val)
-        dyn_clause_cap = min(
-            StrategySettings.AUTONOMOUS_CLAUSE_HARD_CAP_EUR,
-            max(StrategySettings.AUTONOMOUS_CLAUSE_MAX_EUR, int(net_equity * StrategySettings.AUTONOMOUS_CLAUSE_MAX_PCT)),
-        )
         running_cash_for_clauses = float(ctx["current_cash"]) + float(executed_sales_cash_gain) - float(spent_cash_neg)
         live_available_max_bid = max(
             0.0,
@@ -1082,13 +1130,18 @@ class AutopilotRunner:
 
                     # Strategy-driven clause cadence gate before PRE_CLAUSE_LOCK:
                     # Defer to PRE_CLAUSE_LOCK whenever > 3.0h remain before the 48h lock (prevents rival retaliation!),
-                    # executing immediately only for rare ultra-bargains (ratio <= 1.35x & delta_xp >= 2.0).
+                    # executing immediately for rare ultra-bargains (ratio <= 1.35x & delta_xp >= 2.0) or urgent
+                    # EMERGENCY_GK_RESCUE when <= 18h remain before the 48h clause freeze.
                     if self.trigger_phase != "PRE_CLAUSE_LOCK" and float(phase_ctx.hours_to_clause_lock) > 3.0:
                         clause_ratio_c = float(
                             c.get("clause_ratio")
                             or (amt / max(1.0, float(c.get("market_price") or amt)))
                         )
-                        ultra_bargain_now = (clause_ratio_c <= 1.35 and float(c.get("delta_xp_xi", 0.0)) >= 2.0)
+                        is_emerg_c = bool(c.get("is_emergency_rescue") or str(c.get("regime") or "") in _EMERG_CLAUSE_REGIMES)
+                        ultra_bargain_now = (
+                            (clause_ratio_c <= 1.35 and float(c.get("delta_xp_xi", 0.0)) >= 2.0)
+                            or (is_emerg_c and float(phase_ctx.hours_to_clause_lock) <= 18.0)
+                        )
                         if eff_timing in ("PRE_LOCK_SURGICAL", "HYBRID") and not ultra_bargain_now:
                             execution_results.append({
                                 "type": "CLAUSE_DEFERRED",
@@ -1544,6 +1597,11 @@ class AutopilotRunner:
                 print(f"⚠️ Aviso recalculando XI post-ejecución: {e_pm}")
 
         lineup_info = approved_plan.get("lineup", {})
+        final_lineup_slots = lineup_info.get("slots") or []
+        final_has_gk = any(str(sl.get("linea") or "").upper() == "GK" for sl in final_lineup_slots)
+        empty_gk_alert = bool(len(owned_pids_now) >= 10 and not final_has_gk)
+        final_n_starters = len(lineup_info.get("player_ids") or [])
+        empty_xi_slots_alert = bool(len(owned_pids_now) >= 8 and final_n_starters < 11)
         should_sync_lineup = (self.trigger_phase != "PRE_CLAUSE_LOCK") or bool(acquired_pids_now or sold_pids_now)
         if lineup_info and lineup_info.get("player_ids") and should_sync_lineup:
             if self.mode in ("SEMI_AUTO", "FULL_AUTO") or self.dry_run:
@@ -1715,6 +1773,27 @@ class AutopilotRunner:
                     ),
                     "version_codigo": f"{sha_m} | {arch_id} | {self.mode}",
                 })
+            if empty_gk_alert or empty_xi_slots_alert:
+                now_dt_gk = _now_local()
+                sha_gk, _, _ = _resolve_git_version_info()
+                ev_code_al = "EMPTY_GK_ALERT" if empty_gk_alert else "EMPTY_XI_SLOT_ALERT"
+                lbl_al = "PORTERÍA VACÍA" if empty_gk_alert else f"XI INCOMPLETO ({final_n_starters}/11)"
+                audit_entries.append({
+                    "log_id": f"{now_dt_gk.strftime('%Y%m%dT%H%M%S')}_{ev_code_al}",
+                    "fecha_hora": now_dt_gk.strftime("%Y-%m-%d %H:%M:%S"),
+                    "jornada": int(ctx.get("target_jornada_num") or 0),
+                    "fase": f"{self.trigger_phase}:{phase_ctx.phase_name}",
+                    "tipo_evento": ev_code_al,
+                    "jugador": lbl_al,
+                    "player_id": 0,
+                    "importe_eur": int(round(float(validated.get("projected_cash") or 0.0))),
+                    "estado": "ERROR",
+                    "detalle": (
+                        f"ALERTA CRÍTICA: {lbl_al} (XI {lineup_info.get('formation')} con {final_n_starters}/11 titulares · "
+                        f"clauses_open={phase_ctx.clauses_open} · h_cierre={phase_ctx.hours_to_clause_lock:.1f}h)"
+                    ),
+                    "version_codigo": f"{sha_gk} | {arch_id} | {self.mode}",
+                })
             self.memory.record_agent_activity_batch(audit_entries)
 
         league_bulletin = ctx.get("league_bulletin") or {}
@@ -1756,6 +1835,8 @@ class AutopilotRunner:
             "staged_pre_close_bids": staged_pre_close_bids,
             "pre_close_outcomes_today": pre_close_outcomes_today,
             "sniper_missed_bids": sniper_missed_bids,
+            "empty_gk_alert": empty_gk_alert,
+            "empty_xi_slots_alert": empty_xi_slots_alert,
             "pending_round_bonus": ctx.get("pending_round_bonus") or {},
             "available_max_bid_initial": int(base_max_bid),
             "available_max_bid_effective": int(max(0.0, live_available_max_bid)),

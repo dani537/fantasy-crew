@@ -705,13 +705,14 @@ class LeagueRulesEngine:
         )
 
         # Tactical intraday windows (only active on real confirmed schedules, not `00:01` placeholders)
-        # Surgical PRE_CLAUSE_LOCK window: final 45 min before 48h freeze so dynamic_dispatcher sleeps cleanly
-        # to T_clause_lock - 120s instead of firing 2h+ early and giving rivals time to retaliate!
+        # Surgical PRE_CLAUSE_LOCK window: final 60 min (0.02h..1.00h = T_lock-60m .. T_lock-72s) before
+        # the 48h freeze so 2-3 30-minute GitHub Actions cron slots cover it redundantly and
+        # dynamic_dispatcher hydrates Sheets upfront then sleeps cleanly to T_clause_lock - 180s!
         in_pre_clause = (
             bool(self.clause_enabled)
             and (active_jn is None)
             and (not is_placeholder)
-            and (0.05 <= hrs_to_cl <= 0.75)
+            and (0.02 <= hrs_to_cl <= 1.00)
         )
         in_pre_solvency = (not is_placeholder) and (1.35 < hrs_to_ko <= 3.25)
         in_final_lineup = (not is_placeholder) and (0.10 <= hrs_to_ko <= 1.35)

@@ -306,16 +306,20 @@ class DynamicRoundDispatcher:
         eff_mode = mode or StrategySettings.AUTOPILOT_MODE
         print(f"⚡ Ventana táctica activa detectada: {event_key} (Kickoff J{jn}: {phase.next_kickoff_ts}) -> Disparando Autopilot ({eff_mode})...")
 
-        # Surgical pre-clause precision wait: inside the final 45 minutes before the 48h clause lock,
-        # sleep cleanly until T_clause_lock - 120s so offensive clauses execute right before lockout (zero retaliation margin).
-        if chosen_trigger == "PRE_CLAUSE_LOCK" and eff_mode != "DRY_RUN" and not GeneralSettings.DRY_RUN and force_phase is None:
-            sec_to_lock = float(phase.hours_to_clause_lock) * 3600.0
-            if 150.0 < sec_to_lock <= 2700.0:
-                wait_s = sec_to_lock - 120.0
-                print(f"⏳ Precisión PRE_CLAUSE_LOCK: esperando {wait_s:.0f}s hasta T_cierre - 120s para evitar represalias...")
-                time.sleep(wait_s)
-
+        # Hydrate full warehouse BEFORE any pre-lock sleep so Sheets sync never eats into the final clause window!
+        t_hydrate_start = time.time()
         self._ensure_full_warehouse_ready()
+        hydrate_elapsed = time.time() - t_hydrate_start
+
+        # Surgical pre-clause precision wait: inside the final 60 minutes before the 48h clause lock,
+        # sleep cleanly until T_clause_lock - 180s so offensive/emergency clauses execute right before lockout
+        # (minimal retaliation margin while leaving 3 full minutes for FastDelta + MILP + pay_clause + set_lineup).
+        if chosen_trigger == "PRE_CLAUSE_LOCK" and eff_mode != "DRY_RUN" and not GeneralSettings.DRY_RUN and force_phase is None:
+            sec_to_lock = max(0.0, float(phase.hours_to_clause_lock) * 3600.0 - hydrate_elapsed)
+            if 200.0 < sec_to_lock <= 3660.0:
+                wait_s = sec_to_lock - 180.0
+                print(f"⏳ Precisión PRE_CLAUSE_LOCK: esperando {wait_s:.0f}s hasta T_cierre - 180s para evitar represalias...")
+                time.sleep(wait_s)
 
         from src.tools.strategy_engine.autopilot import AutopilotRunner
         runner = AutopilotRunner(

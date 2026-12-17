@@ -82,19 +82,28 @@ class ClauseSniper:
         remaining_rounds: int = 26,
         macro_phase: Optional[str] = None,
         points_weight_mult: float = 1.0,
+        emergency_positions: Optional[Set[str]] = None,
+        emergency_max_budget: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """
         Returns ranked rival players whose release clause offers positive net alpha,
         strictly respecting the 48h pre-kickoff / active-round freeze (`clauses_open`)
         and 5-day post-purchase immunity (`locked_player_ids`).
+
+        When `emergency_positions` is provided (e.g. `{"GK"}` after a rival clauses our only
+        goalkeeper and no starting GK is on today's Computer market), enables Emergency Slot
+        Rescue mode for those positions so starting GKs (which structurally sit at 2.5x-4.0x MV
+        due to fixed Biwenger clause brackets) are rescued cleanly instead of fielding -4 pts/round.
         """
+        emerg_pos = {str(p).upper() for p in (emergency_positions or set()) if str(p).strip()}
+        eff_scan_budget = max(float(max_budget), float(emergency_max_budget or 0.0)) if emerg_pos else float(max_budget)
         if (
             self.policy == "DISABLED"
             or not clauses_open
             or not self.rules.clause_enabled
             or df_market_today is None
             or df_market_today.empty
-            or max_budget <= 300_000
+            or eff_scan_budget <= 300_000
         ):
             return []
 
@@ -146,25 +155,22 @@ class ClauseSniper:
             subida = safe_num(raw_sub, 0.0)
             raw_clause = safe_num(raw_cl, 0.0)
             clause = raw_clause if raw_clause > 0 else float(self.rules.compute_official_clause(price))
-            if clause <= 0 or clause > max_budget:
+            if clause <= 0:
                 continue
 
             avg_pts_raw = safe_num(str(raw_avg).replace(",", "."))
             efr_72h = float(efr_map.get(pid, subida * 2.4))
             xp_best = float(xp_info.get("xp_best", 0.0))
             xp_healthy = float(xp_info.get("xp_healthy", xp_best))
-            best_line = str(xp_info.get("best_line", xp_info.get("natural_pos", "MF")))
-            valid_lines = {x.strip() for x in str(xp_info.get("valid_lines", best_line)).split(",") if x.strip()}
+            best_line = str(xp_info.get("best_line", xp_info.get("natural_pos", "MF"))).upper()
+            valid_lines = {x.strip().upper() for x in str(xp_info.get("valid_lines", best_line)).split(",") if x.strip()}
             p_start = float(xp_info.get("p_start", 0.0))
             xi_floor = float(my_current_xi_floor_by_pos.get(best_line, 3.5))
             delta_xp = max(0.0, xp_best - xi_floor)
 
-            # High-value / Group-B Top-60 stars frequently oscillate slightly (-10k..-55k/day) in Biwenger
-            # without losing XI point ceiling; allow mature elite scorers through while blocking falling non-elite fluff.
-            is_elite_scorer = (xp_healthy >= 5.2 or avg_pts_raw >= 5.2)
-            rel_tick_tol = max(55_000.0 if is_elite_scorer else 35_000.0, price * (0.0090 if is_elite_scorer else 0.0065))
-            is_elite_rebound = (xp_healthy >= 4.9 or avg_pts_raw >= 4.9) and subida >= -rel_tick_tol and efr_72h >= -(rel_tick_tol * 2.8)
-            if (subida < 0 or efr_72h < 0) and not is_elite_rebound:
+            is_emergency_pos = bool(emerg_pos) and (best_line in emerg_pos)
+            pos_budget_cap = eff_scan_budget if is_emergency_pos else float(max_budget)
+            if clause > pos_budget_cap:
                 continue
 
             clause_ratio = clause / price
@@ -191,6 +197,56 @@ class ClauseSniper:
             proj_12d_price = min(price + proj_12d_gain, price * 4.5 + 1_800_000.0)
 
             pts_wt = float(np.clip(points_weight_mult, 0.85, 1.40))
+            strategic_bonus_eur = 0.0
+            if owner in top_rivals:
+                strategic_bonus_eur += min(650_000.0, clause * 0.04)
+            if best_line in prio_pos:
+                strategic_bonus_eur += 350_000.0
+
+            # Emergency empty-slot rescue (e.g. our only GK or last unfillable DF/MF/FW slot got claused
+            # right before the 48h lock): GKs structurally sit at 2.5x-4.0x MV due to fixed 5M/10M/16M
+            # brackets, while outfield starters sit around 1.8x-3.0x MV. Evaluate them by true empty-slot
+            # rescue value (avoiding -4.0 pts/round penalty per empty slot).
+            if is_emergency_pos:
+                max_emerg_ratio = 4.20 if best_line == "GK" else 3.00
+                if p_start >= 0.70 and (xp_best >= 2.8 or avg_pts_raw >= 3.2) and clause_ratio <= max_emerg_ratio:
+                    eff_empty_delta_xp = xp_best + (4.0 if xi_floor <= 0.1 else max(0.0, 2.0 - xi_floor))
+                    emerg_horizon = float(np.clip(0.68 * float(remaining_rounds), 10.0, 20.0))
+                    emerg_pt_val = max(pt_val_base, 85_000.0) * pts_wt
+                    emerg_xi_eur = eff_empty_delta_xp * emerg_horizon * emerg_pt_val
+                    emerg_total_val = max(price * 0.85, proj_12d_price) + emerg_xi_eur + strategic_bonus_eur
+                    emerg_net_alpha = emerg_total_val - clause
+                    candidates.append({
+                        "player_id": pid,
+                        "nombre": str(raw_nom or ""),
+                        "equipo": str(raw_eq or ""),
+                        "victim_manager": owner,
+                        "position": best_line,
+                        "market_price": round(price),
+                        "clause_amount": int(round(clause)),
+                        "clause_ratio": round(clause_ratio, 2),
+                        "subida_24h": round(subida),
+                        "efr_72h": round(efr_72h),
+                        "xp_best": round(xp_best, 2),
+                        "delta_xp_xi": round(eff_empty_delta_xp, 2),
+                        "scarcity_tier": scarcity_tier,
+                        "n_free_comparable": n_free_comp,
+                        "projected_12d_val": round(emerg_total_val),
+                        "net_alpha_eur": round(emerg_net_alpha),
+                        "alpha_roi": round(emerg_net_alpha / clause, 4),
+                        "snipe_type": "EMERGENCY_GK_RESCUE" if best_line == "GK" else "EMERGENCY_SLOT_RESCUE",
+                        "is_emergency_rescue": True,
+                    })
+                continue
+
+            # High-value / Group-B Top-60 stars frequently oscillate slightly (-10k..-55k/day) in Biwenger
+            # without losing XI point ceiling; allow mature elite scorers through while blocking falling non-elite fluff.
+            is_elite_scorer = (xp_healthy >= 5.2 or avg_pts_raw >= 5.2)
+            rel_tick_tol = max(55_000.0 if is_elite_scorer else 35_000.0, price * (0.0090 if is_elite_scorer else 0.0065))
+            is_elite_rebound = (xp_healthy >= 4.9 or avg_pts_raw >= 4.9) and subida >= -rel_tick_tol and efr_72h >= -(rel_tick_tol * 2.8)
+            if (subida < 0 or efr_72h < 0) and not is_elite_rebound:
+                continue
+
             is_scarce_anchor = (scarcity_tier in ("IRREPLACEABLE_FREE", "SCARCE") or xp_best >= 5.2 or avg_pts_raw >= 5.2) and p_start >= 0.78
             is_tier1_superstar = (xp_healthy >= 6.0 or avg_pts_raw >= 6.0 or scarcity_tier == "IRREPLACEABLE_FREE" or price >= 12_000_000.0)
             idle_boost = 1.0 + (idle_boost_raw if is_tier1_superstar else 0.55 * idle_boost_raw)
@@ -206,12 +262,6 @@ class ClauseSniper:
                 horizon_matchdays = 8.0 if p_start >= 0.80 else (6.0 if p_start >= 0.70 else 3.5)
                 eff_pt_val = pt_val_base * pts_wt
             xi_points_eur = delta_xp * horizon_matchdays * eff_pt_val * idle_boost if p_start >= 0.65 else 0.0
-
-            strategic_bonus_eur = 0.0
-            if owner in top_rivals:
-                strategic_bonus_eur += min(650_000.0, clause * 0.04)
-            if best_line in prio_pos:
-                strategic_bonus_eur += 350_000.0
 
             total_12d_valuation = proj_12d_price + xi_points_eur + strategic_bonus_eur
             net_alpha_eur = total_12d_valuation - clause - float(clause_alpha_floor_delta_eur)
@@ -359,7 +409,14 @@ class ClauseSniper:
                     "snipe_type": "MICRO_BREAKOUT_SNIPE" if is_micro_breakout else "STAR_UNDERCLAUSED_SNIPE",
                 })
 
-        candidates.sort(key=lambda x: (x["alpha_roi"], x["net_alpha_eur"]), reverse=True)
+        candidates.sort(
+            key=lambda x: (
+                2 if (x.get("is_emergency_rescue") and x.get("position") == "GK") else (1 if x.get("is_emergency_rescue") else 0),
+                x["alpha_roi"],
+                x["net_alpha_eur"],
+            ),
+            reverse=True,
+        )
         return candidates[:8]
 
     def scan_defensive_shields(
