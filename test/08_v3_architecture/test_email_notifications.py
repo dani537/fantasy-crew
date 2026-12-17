@@ -780,6 +780,41 @@ class TestEmailNotificationsAndVisuals(unittest.TestCase):
             m_tg.assert_called_once()
             m_em.assert_called_once()
 
+    def test_staged_chamber_renders_contested_floor_bids_with_footnote(self):
+        summary = _sample_cycle_summary()
+        summary["plan"]["market_bids"] = []
+        summary["staged_pre_close_bids"] = [
+            {
+                "player_id": 27996, "nombre": "Paredes", "position": "DF",
+                "bid_0_rivals": 2_143_100, "bid_1_rival": 0, "bid_2plus_rivals": 0, "bid_blind": 2_159_778,
+                "floor_bid_1_rival": 2_174_600, "floor_bid_2plus_rivals": 2_174_600,
+                "is_backup": False,
+            },
+            {
+                "player_id": 31018, "nombre": "Santiago Mouriño", "position": "DF",
+                "bid_0_rivals": 2_101_900, "bid_1_rival": 2_280_318, "bid_2plus_rivals": 0, "bid_blind": 2_327_164,
+                "context": {"contested_floor_bids": {"1": 0, "2+": 2_280_318}},
+                "is_backup": False,
+            },
+        ]
+        html_out = NotificationHub._build_email_html(
+            summary=summary,
+            pending=[],
+            team_name=summary["team_name"],
+            league_name=summary["league_name"],
+            trigger_label="MORNING_FULL",
+            phase_name="OPEN_TRADING",
+            inline_cids=set(),
+        )
+        plain_out = NotificationHub._build_plain_text(
+            summary, [], summary["team_name"], summary["league_name"], "MORNING_FULL", "OPEN_TRADING"
+        )
+        self.assertIn("2,174,600 €*", html_out)
+        self.assertIn("2,280,318 €*", html_out)
+        self.assertIn("Puja suelo prudente en 2.ª pasada", html_out)
+        self.assertIn("suelo 2,174,600 €*", plain_out)
+        self.assertIn("suelo 2,280,318 €*", plain_out)
+
     def test_plain_text_and_telegram_render_pending_bonus_and_sniper_missed_without_crash(self):
         """Regression test for Phase 2 #1: _build_plain_text and _build_telegram_html must both handle pending_round_bonus & sniper_missed_bids."""
         summary = _sample_cycle_summary()

@@ -1546,6 +1546,8 @@ class PortfolioOptimizer:
                                 "bid_1_rival": int(ladder["bid_1_rival"]),
                                 "bid_2plus_rivals": int(ladder["bid_2plus_rivals"]),
                                 "bid_blind": int(ladder["bid_blind"]),
+                                "floor_bid_1_rival": int(ladder.get("floor_bid_1_rival") or 0),
+                                "floor_bid_2plus_rivals": int(ladder.get("floor_bid_2plus_rivals") or 0),
                                 "win_prob_0": float(ladder["win_prob_0"]),
                                 "win_prob_1": float(ladder["win_prob_1"]),
                                 "win_prob_2plus": float(ladder["win_prob_2plus"]),
@@ -1586,6 +1588,8 @@ class PortfolioOptimizer:
                         "bid_1_rival": int(ladder["bid_1_rival"]),
                         "bid_2plus_rivals": int(ladder["bid_2plus_rivals"]),
                         "bid_blind": int(ladder["bid_blind"] or b_amt),
+                        "floor_bid_1_rival": int(ladder.get("floor_bid_1_rival") or 0),
+                        "floor_bid_2plus_rivals": int(ladder.get("floor_bid_2plus_rivals") or 0),
                         "win_prob_0": float(ladder["win_prob_0"]),
                         "win_prob_1": float(ladder["win_prob_1"]),
                         "win_prob_2plus": float(ladder["win_prob_2plus"]),
@@ -1876,6 +1880,10 @@ class PortfolioOptimizer:
                     "context": {
                         **settlement_context,
                         "is_backup": False,
+                        "contested_floor_bids": {
+                            "1": int(b.get("floor_bid_1_rival") or 0),
+                            "2+": int(b.get("floor_bid_2plus_rivals") or 0),
+                        },
                         "win_probs": {
                             "0": b.get("win_prob_0", b.get("win_prob_est", 0.0)),
                             "1": b.get("win_prob_1", 0.0),
@@ -1909,6 +1917,10 @@ class PortfolioOptimizer:
                         "context": {
                             **settlement_context,
                             "is_backup": True,
+                            "contested_floor_bids": {
+                                "1": int(b.get("floor_bid_1_rival") or 0),
+                                "2+": int(b.get("floor_bid_2plus_rivals") or 0),
+                            },
                             "win_probs": {
                                 "0": b.get("win_prob_0", b.get("win_prob_est", 0.0)),
                                 "1": b.get("win_prob_1", 0.0),

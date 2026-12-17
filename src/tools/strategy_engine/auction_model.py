@@ -499,9 +499,72 @@ class AuctionBidModel:
             "win_prob_est": round(best_wp, 3),
         }
 
+    @staticmethod
+    def _compute_contested_floor_bids(
+        player_id: int,
+        market_price: float,
+        asking_price: float,
+        efr_72h: float,
+        intrinsic_value: float,
+        regime_0: str,
+        bid_0: int,
+        bid_1: int,
+        bid_2p: int,
+        efr_weight: float = 1.0,
+        overbid_cap_mult: float = 1.0,
+    ) -> tuple[int, int]:
+        """
+        Computes prudent Pass-2 'free-option' floor bids (`floor_1`, `floor_2p`) for contested
+        rungs whose primary Pass-1 bid was 0 (`SKIP`).
+        Returns `(floor_1, floor_2p)` where each entry is 0 when the corresponding Pass-1 rung is
+        already positive or when no strictly profitable floor exists.
+        """
+        if bid_0 <= 0:
+            return 0, 0
+
+        vm = float(max(150_000.0, market_price))
+        ask = float(max(150_000.0, asking_price if asking_price > 0 else vm))
+        iv = float(intrinsic_value or 0.0)
+        reg = str(regime_0 or "").strip().upper()
+        floor_1 = 0
+        floor_2p = 0
+
+        if reg == "SPECULATIVE_FLIP":
+            efr = float(efr_72h or 0.0)
+            if efr <= 0.0:
+                return 0, 0
+            jitter = 1_300 + (int(player_id) % 7) * 600
+            max_allowed = int(round(vm + efr * 0.65 * float(efr_weight) * float(overbid_cap_mult)))
+            hard_ceiling = min(max_allowed, int(round(iv - 35_000.0)))
+            if hard_ceiling < bid_0:
+                return 0, 0
+            prudent_raw = int(round(max(ask, vm) + min(efr * 0.45, vm * 0.035) + jitter))
+            prudent_capped = max(int(bid_0), min(prudent_raw, hard_ceiling))
+            if bid_1 <= 0:
+                floor_1 = int(prudent_capped)
+            if bid_2p <= 0:
+                if bid_1 > 0:
+                    floor_2p = int(max(int(bid_0), min(int(bid_1), hard_ceiling)))
+                else:
+                    floor_2p = int(prudent_capped)
+            return floor_1, floor_2p
+
+        if reg == "CORE_XI_UPGRADE":
+            if bid_1 <= 0 and (iv - float(bid_0)) >= 40_000.0:
+                floor_1 = int(bid_0)
+            if bid_2p <= 0:
+                if bid_1 > 0 and (iv - float(bid_1)) >= 40_000.0:
+                    floor_2p = int(bid_1)
+                elif (iv - float(bid_0)) >= 40_000.0:
+                    floor_2p = int(bid_0)
+            return floor_1, floor_2p
+
+        return 0, 0
+
     def compute_bid_ladder(self, **kwargs) -> Dict[str, Any]:
         """
         Pre-computes the complete conditional bid ladder (`0_rivals`, `1_rival`, `2plus_rivals`, `blind`)
+        plus prudent Pass-2 contested floor bids (`floor_bid_1_rival`, `floor_bid_2plus_rivals`)
         for staging a Computer ('Mercado') player in `Pujas_Recamara`.
         """
         base_kw = {k: v for k, v in kwargs.items() if k not in ("live_rival_bids", "is_pre_close_snipe")}
@@ -509,12 +572,34 @@ class AuctionBidModel:
         ev_1 = self.compute_optimal_bid(**base_kw, live_rival_bids=1, is_pre_close_snipe=True)
         ev_2p = self.compute_optimal_bid(**base_kw, live_rival_bids=2, is_pre_close_snipe=True)
         ev_blind = self.compute_optimal_bid(**base_kw, live_rival_bids=None, is_pre_close_snipe=True)
+
+        b0 = int(ev_0["bid_amount"]) if ev_0["should_bid"] else 0
+        b1 = int(ev_1["bid_amount"]) if ev_1["should_bid"] else 0
+        b2p = int(ev_2p["bid_amount"]) if ev_2p["should_bid"] else 0
+        bb = int(ev_blind["bid_amount"]) if ev_blind["should_bid"] else 0
+
+        floor_1, floor_2p = self._compute_contested_floor_bids(
+            player_id=int(base_kw.get("player_id") or 0),
+            market_price=float(base_kw.get("market_price") or 0.0),
+            asking_price=float(base_kw.get("asking_price") or 0.0),
+            efr_72h=float(base_kw.get("efr_72h") or 0.0),
+            intrinsic_value=float(ev_0.get("intrinsic_value") or ev_blind.get("intrinsic_value") or 0.0),
+            regime_0=str(ev_0.get("regime") or ev_blind.get("regime") or ""),
+            bid_0=b0,
+            bid_1=b1,
+            bid_2p=b2p,
+            efr_weight=float(base_kw.get("efr_weight", 1.0)),
+            overbid_cap_mult=float(base_kw.get("overbid_cap_mult", 1.0)),
+        )
+
         return {
             "should_stage": bool(ev_blind["should_bid"] or ev_0["should_bid"]),
-            "bid_0_rivals": int(ev_0["bid_amount"]) if ev_0["should_bid"] else 0,
-            "bid_1_rival": int(ev_1["bid_amount"]) if ev_1["should_bid"] else 0,
-            "bid_2plus_rivals": int(ev_2p["bid_amount"]) if ev_2p["should_bid"] else 0,
-            "bid_blind": int(ev_blind["bid_amount"]) if ev_blind["should_bid"] else 0,
+            "bid_0_rivals": b0,
+            "bid_1_rival": b1,
+            "bid_2plus_rivals": b2p,
+            "bid_blind": bb,
+            "floor_bid_1_rival": floor_1,
+            "floor_bid_2plus_rivals": floor_2p,
             "win_prob_0": float(ev_0.get("win_prob_est", 0.0)),
             "win_prob_1": float(ev_1.get("win_prob_est", 0.0)),
             "win_prob_2plus": float(ev_2p.get("win_prob_est", 0.0)),

@@ -488,6 +488,11 @@ class _StrategySettingsMeta(type):
         except ValueError:
             return 2
 
+    @property
+    def PRE_CLOSE_CONTESTED_FLOOR_ENABLED(cls) -> bool:
+        """Enables Pass-2 prudent floor bids at 06:57 on contested targets when slots & safe budget remain."""
+        return _get_config_var("PRE_CLOSE_CONTESTED_FLOOR_ENABLED", "true").lower() in ("1", "true", "yes")
+
 
 class StrategySettings(metaclass=_StrategySettingsMeta):
     pass

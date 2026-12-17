@@ -71,6 +71,7 @@ jobs:
       AUTOPILOT_MODE: ${{ github.event.inputs.autopilot_mode || vars.AUTOPILOT_MODE || 'FULL_AUTO' }}
       LIVE_BID_COUNT_ENABLED: ${{ vars.LIVE_BID_COUNT_ENABLED || 'auto' }}
       PRE_CLOSE_LEAD_SECONDS: ${{ github.event.inputs.lead_seconds || vars.PRE_CLOSE_LEAD_SECONDS || '180' }}
+      PRE_CLOSE_CONTESTED_FLOOR_ENABLED: ${{ vars.PRE_CLOSE_CONTESTED_FLOOR_ENABLED || 'true' }}
       PRE_CLOSE_NOTIFY_CHANNEL: ${{ vars.PRE_CLOSE_NOTIFY_CHANNEL || 'SILENT_ON_OK' }}
       FORCE_RUN: ${{ github.event.inputs.force || 'false' }}
       SKIP_SLEEP: ${{ github.event.inputs.skip_sleep || 'false' }}

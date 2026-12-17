@@ -1699,6 +1699,254 @@ class TestFantasyChampionV3Architecture(unittest.TestCase):
             self.assertEqual(res_ko["outcomes"][0]["live_rivals_seen"], "BLIND")
             mock_actions2.place_bid.assert_not_called()
 
+    def test_auction_bid_ladder_computes_prudent_contested_floor_bids(self):
+        from src.tools.strategy_engine.auction_model import AuctionBidModel
+
+        am = AuctionBidModel()
+        # 1. Modest-EFR speculative flip (Paredes-like): Pass-1 skips 1 & 2+ rivals,
+        #    while Pass-2 computes a strictly profitable prudent floor in [bid_0, max_allowed]
+        paredes_ladder = am.compute_bid_ladder(
+            player_id=27996,
+            market_price=2_140_000,
+            asking_price=2_140_000,
+            subida_24h=30_000,
+            efr_72h=70_000,
+            delta_xp_xi=0.0,
+            p_start=0.50,
+            idle_cash_eur=0.0,
+        )
+        self.assertEqual(paredes_ladder["bid_1_rival"], 0)
+        self.assertEqual(paredes_ladder["bid_2plus_rivals"], 0)
+        self.assertGreaterEqual(paredes_ladder["floor_bid_1_rival"], paredes_ladder["bid_0_rivals"])
+        self.assertLessEqual(paredes_ladder["floor_bid_1_rival"], 2_140_000 + int(70_000 * 0.65))
+        self.assertEqual(paredes_ladder["floor_bid_2plus_rivals"], paredes_ladder["floor_bid_1_rival"])
+        self.assertLessEqual(
+            paredes_ladder["floor_bid_1_rival"],
+            paredes_ladder["eval_0"]["intrinsic_value"] - 35_000,
+        )
+
+        # 2. High-EFR speculative flip (Mouriño-like): Pass-1 approves 1 rival, skips 2+ rivals;
+        #    Pass-2 leaves floor_1=0 (already Pass-1) and reuses <= bid_1_rival for floor_2p
+        mourino_ladder = am.compute_bid_ladder(
+            player_id=31018,
+            market_price=2_100_000,
+            asking_price=2_100_000,
+            subida_24h=130_000,
+            efr_72h=400_000,
+            delta_xp_xi=0.0,
+            p_start=0.60,
+            idle_cash_eur=0.0,
+        )
+        self.assertGreater(mourino_ladder["bid_1_rival"], 0)
+        self.assertEqual(mourino_ladder["floor_bid_1_rival"], 0)
+        if mourino_ladder["bid_2plus_rivals"] == 0:
+            self.assertGreaterEqual(mourino_ladder["floor_bid_2plus_rivals"], mourino_ladder["bid_0_rivals"])
+            self.assertLessEqual(mourino_ladder["floor_bid_2plus_rivals"], mourino_ladder["bid_1_rival"])
+
+    def test_pre_market_close_sniper_two_pass_contested_floor_priority_and_guards(self):
+        import tempfile
+        import os
+        from unittest.mock import MagicMock, patch
+        from src.tools.strategy_engine.strategy_memory import StrategyMemoryLedger
+        from src.tools.scheduler.pre_market_close import PreMarketCloseSniper
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            db_p = os.path.join(tmpd, "sniper_p2.db")
+            mem = StrategyMemoryLedger(db_path=db_p, sync_sheets=False)
+            close_ts = 1_800_100_000
+
+            # Scenario A: 4 contested speculative flips (today's real 2026-12-17 scenario) + 1 uncontested backup
+            # With max_bids_allowed=3:
+            #   - Pass 1 MUST fire the uncontested backup (#5) FIRST!
+            #   - Pass 2 MUST prioritize the 1-rival flip (#4 Paredes) BEFORE 2+-rival flips (#1 Drkusic, #2 Balde)
+            #   - The remaining 2+-rival flips beyond max_bids_allowed stay SKIPPED_CONTESTED!
+            mem.stage_pre_close_bids(
+                [
+                    {
+                        "player_id": 42119, "nombre": "Drkusic", "position": "DF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 720_000, "ask_price": 720_000, "intrinsic_value": 1_106_330, "efr_72h": 240_000,
+                        "until_ts": close_ts, "priority_rank": 1,
+                        "bid_0_rivals": 721_300, "bid_1_rival": 774_758, "bid_2plus_rivals": 0, "bid_blind": 734_912,
+                        "context": {
+                            "is_kickoff_day_at_settlement": False, "safe_debt_cap": 10_000_000, "reserve_buf": 0,
+                            "max_bids_allowed": 3, "team_max_size": 19,
+                            "contested_floor_bids": {"1": 0, "2+": 774_758},
+                        },
+                    },
+                    {
+                        "player_id": 10040, "nombre": "Balde", "position": "DF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 790_000, "ask_price": 790_000, "intrinsic_value": 934_874, "efr_72h": 90_000,
+                        "until_ts": close_ts, "priority_rank": 2,
+                        "bid_0_rivals": 792_500, "bid_1_rival": 851_155, "bid_2plus_rivals": 0, "bid_blind": 807_435,
+                        "context": {
+                            "is_kickoff_day_at_settlement": False, "safe_debt_cap": 10_000_000, "reserve_buf": 0,
+                            "max_bids_allowed": 3, "team_max_size": 19,
+                            "contested_floor_bids": {"1": 0, "2+": 848_500},
+                        },
+                    },
+                    {
+                        "player_id": 27996, "nombre": "Paredes", "position": "DF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 2_140_000, "ask_price": 2_140_000, "intrinsic_value": 2_252_680, "efr_72h": 70_000,
+                        "until_ts": close_ts, "priority_rank": 3,
+                        "bid_0_rivals": 2_143_100, "bid_1_rival": 0, "bid_2plus_rivals": 0, "bid_blind": 2_159_778,
+                        "context": {
+                            "is_kickoff_day_at_settlement": False, "safe_debt_cap": 10_000_000, "reserve_buf": 0,
+                            "max_bids_allowed": 3, "team_max_size": 19,
+                            "contested_floor_bids": {"1": 2_174_600, "2+": 2_174_600},
+                        },
+                    },
+                    {
+                        "player_id": 99001, "nombre": "Reserva Sin Rivales", "position": "MF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 1_000_000, "ask_price": 1_000_000, "intrinsic_value": 1_180_000, "efr_72h": 110_000,
+                        "until_ts": close_ts, "priority_rank": 4,
+                        "bid_0_rivals": 1_002_500, "bid_1_rival": 0, "bid_2plus_rivals": 0, "bid_blind": 1_020_000,
+                        "context": {
+                            "is_kickoff_day_at_settlement": False, "safe_debt_cap": 10_000_000, "reserve_buf": 0,
+                            "max_bids_allowed": 3, "team_max_size": 19, "is_backup": True,
+                        },
+                    },
+                ],
+                close_date="2026-12-17",
+            )
+            live_snap = {
+                "league_id": 1, "user_id": 2, "balance": -807_474.0, "available_max_bid": 17_935_026.0,
+                "committed_bids_eur": 0, "owned_pids": {1, 2, 3}, "squad_size": 14, "own_comp_bid_pids": set(),
+                "comp_sales_by_pid": {
+                    42119: {"player_id": 42119, "ask_price": 720_000, "until_ts": close_ts, "raw_bid_count": 3},
+                    10040: {"player_id": 10040, "ask_price": 790_000, "until_ts": close_ts, "raw_bid_count": 2},
+                    27996: {"player_id": 27996, "ask_price": 2_140_000, "until_ts": close_ts, "raw_bid_count": 1},
+                    99001: {"player_id": 99001, "ask_price": 1_000_000, "until_ts": close_ts, "raw_bid_count": 0},
+                },
+                "market_close_ts": close_ts, "market_has_live_bid_signal": True,
+                "cdn_status_by_pid": {42119: "ok", 10040: "ok", 27996: "ok", 99001: "ok"},
+                "elapsed_sec": 0.3,
+            }
+
+            placed_order = []
+            mock_actions = MagicMock()
+            def _track_bid(player_id, amount, seller_user_id=None):
+                placed_order.append((player_id, amount))
+                return {"status": "OK"}
+            mock_actions.place_bid.side_effect = _track_bid
+
+            with patch.dict(os.environ, {"LIVE_BID_COUNT_ENABLED": "true", "PRE_CLOSE_CONTESTED_FLOOR_ENABLED": "true"}):
+                sniper = PreMarketCloseSniper(
+                    mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                    memory_ledger=mem, market_actions=mock_actions,
+                    live_fetcher=lambda: live_snap, until_fetcher=lambda: close_ts,
+                    clock_fn=lambda: float(close_ts - 120),
+                )
+                res = sniper.execute(close_date="2026-12-17", skip_sleep=True, notify=False)
+
+            self.assertTrue(res["triggered"])
+            self.assertEqual(res["bids_placed"], 3)
+            self.assertEqual(res["pass2_floor_bids_placed"], 2)
+            # Exact firing order: Pass 1 uncontested backup (99001) -> Pass 2 1-rival Paredes (27996) -> Pass 2 2+-rival Drkusic (42119)
+            self.assertEqual(placed_order, [(99001, 1_002_500), (27996, 2_174_600), (42119, 774_758)])
+            by_pid = {int(o["player_id"]): o for o in res["outcomes"]}
+            self.assertEqual(by_pid[99001]["status"], "EXECUTED")
+            self.assertEqual(by_pid[27996]["status"], "EXECUTED")
+            self.assertIn("2.ª pasada suelo", by_pid[27996]["execution_detail"])
+            self.assertEqual(by_pid[42119]["status"], "EXECUTED")
+            self.assertEqual(by_pid[10040]["status"], "SKIPPED_CONTESTED")
+            # Outcomes list preserves original priority_rank order
+            self.assertEqual([int(o["player_id"]) for o in res["outcomes"]], [42119, 10040, 27996, 99001])
+
+            # Scenario B: Legacy already-staged cartridge WITHOUT contested_floor_bids in context (Santiago Mouriño tomorrow)
+            mem.stage_pre_close_bids(
+                [
+                    {
+                        "player_id": 31018, "nombre": "Santiago Mouriño", "position": "DF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 2_100_000, "ask_price": 2_100_000, "intrinsic_value": 2_743_884, "efr_72h": 400_000,
+                        "until_ts": close_ts, "priority_rank": 1,
+                        "bid_0_rivals": 2_101_900, "bid_1_rival": 2_280_318, "bid_2plus_rivals": 0, "bid_blind": 2_327_164,
+                        "context": {
+                            "is_kickoff_day_at_settlement": False, "safe_debt_cap": 11_045_160, "reserve_buf": 0,
+                            "max_bids_allowed": 4, "team_max_size": 19,
+                        },
+                    },
+                ],
+                close_date="2026-12-18",
+            )
+            mourino_snap = {
+                **live_snap,
+                "comp_sales_by_pid": {31018: {"player_id": 31018, "ask_price": 2_100_000, "until_ts": close_ts, "raw_bid_count": 2}},
+                "cdn_status_by_pid": {31018: "ok"},
+            }
+            mock_actions_b = MagicMock()
+            mock_actions_b.place_bid.return_value = {"status": "OK"}
+            with patch.dict(os.environ, {"LIVE_BID_COUNT_ENABLED": "true", "PRE_CLOSE_CONTESTED_FLOOR_ENABLED": "true"}):
+                sniper_b = PreMarketCloseSniper(
+                    mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                    memory_ledger=mem, market_actions=mock_actions_b,
+                    live_fetcher=lambda: mourino_snap, until_fetcher=lambda: close_ts,
+                    clock_fn=lambda: float(close_ts - 120),
+                )
+                res_b = sniper_b.execute(close_date="2026-12-18", skip_sleep=True, notify=False)
+            self.assertEqual(res_b["bids_placed"], 1)
+            self.assertEqual(res_b["outcomes"][0]["status"], "EXECUTED")
+            self.assertEqual(res_b["outcomes"][0]["executed_amount"], 2_280_318)
+
+            # Scenario C: Toggle disabled (`PRE_CLOSE_CONTESTED_FLOOR_ENABLED=false`) skips cleanly
+            mem.stage_pre_close_bids(
+                [
+                    {
+                        "player_id": 31018, "nombre": "Santiago Mouriño", "position": "DF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 2_100_000, "ask_price": 2_100_000, "intrinsic_value": 2_743_884, "efr_72h": 400_000,
+                        "until_ts": close_ts, "priority_rank": 1,
+                        "bid_0_rivals": 2_101_900, "bid_1_rival": 2_280_318, "bid_2plus_rivals": 0, "bid_blind": 2_327_164,
+                        "context": {
+                            "is_kickoff_day_at_settlement": False, "safe_debt_cap": 11_045_160, "reserve_buf": 0,
+                            "max_bids_allowed": 4, "team_max_size": 19,
+                            "contested_floor_bids": {"1": 0, "2+": 2_280_318},
+                        },
+                    },
+                ],
+                close_date="2026-12-19",
+            )
+            mock_actions_c = MagicMock()
+            with patch.dict(os.environ, {"LIVE_BID_COUNT_ENABLED": "true", "PRE_CLOSE_CONTESTED_FLOOR_ENABLED": "false"}):
+                sniper_c = PreMarketCloseSniper(
+                    mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                    memory_ledger=mem, market_actions=mock_actions_c,
+                    live_fetcher=lambda: mourino_snap, until_fetcher=lambda: close_ts,
+                    clock_fn=lambda: float(close_ts - 120),
+                )
+                res_c = sniper_c.execute(close_date="2026-12-19", skip_sleep=True, notify=False)
+            self.assertEqual(res_c["bids_placed"], 0)
+            self.assertEqual(res_c["outcomes"][0]["status"], "SKIPPED_CONTESTED")
+            mock_actions_c.place_bid.assert_not_called()
+
+            # Scenario D: Kickoff day with negative balance still strictly aborts Pass-2 floor with ABORTED_SOLVENCY
+            mem.stage_pre_close_bids(
+                [
+                    {
+                        "player_id": 31018, "nombre": "Santiago Mouriño", "position": "DF", "regime": "SPECULATIVE_FLIP",
+                        "market_price": 2_100_000, "ask_price": 2_100_000, "intrinsic_value": 2_743_884, "efr_72h": 400_000,
+                        "until_ts": close_ts, "priority_rank": 1,
+                        "bid_0_rivals": 2_101_900, "bid_1_rival": 2_280_318, "bid_2plus_rivals": 0, "bid_blind": 2_327_164,
+                        "context": {
+                            "is_kickoff_day_at_settlement": True, "safe_debt_cap": 0, "reserve_buf": 0,
+                            "max_bids_allowed": 4, "team_max_size": 19,
+                            "contested_floor_bids": {"1": 0, "2+": 2_280_318},
+                        },
+                    },
+                ],
+                close_date="2026-12-20",
+            )
+            mock_actions_d = MagicMock()
+            with patch.dict(os.environ, {"LIVE_BID_COUNT_ENABLED": "true", "PRE_CLOSE_CONTESTED_FLOOR_ENABLED": "true"}):
+                sniper_d = PreMarketCloseSniper(
+                    mode="FULL_AUTO", db_path=db_p, dry_run=False, lead_seconds=180,
+                    memory_ledger=mem, market_actions=mock_actions_d,
+                    live_fetcher=lambda: mourino_snap, until_fetcher=lambda: close_ts,
+                    clock_fn=lambda: float(close_ts - 120),
+                )
+                res_d = sniper_d.execute(close_date="2026-12-20", skip_sleep=True, notify=False)
+            self.assertEqual(res_d["bids_placed"], 0)
+            self.assertEqual(res_d["outcomes"][0]["status"], "ABORTED_SOLVENCY")
+            mock_actions_d.place_bid.assert_not_called()
+
     def test_pending_round_bonus_prevents_tchouameni_sale_and_enforces_kickoff_safety(self):
         """
         Regression test for Dec 1 Tchouameni incident:

@@ -299,8 +299,11 @@ class NotificationHub:
                 b1 = int(sc.get("bid_1_rival") or 0)
                 b2 = int(sc.get("bid_2plus_rivals") or 0)
                 bb = int(sc.get("bid_blind") or sc.get("amount") or 0)
-                b1_txt = f"{b1:,} €" if b1 > 0 else "SKIP"
-                b2_txt = f"{b2:,} €" if b2 > 0 else "SKIP"
+                sc_floors = ((sc.get("context") or {}).get("contested_floor_bids") or {}) if isinstance(sc.get("context"), dict) else {}
+                f1 = int(sc.get("floor_bid_1_rival") or sc_floors.get("1") or 0)
+                f2 = int(sc.get("floor_bid_2plus_rivals") or sc_floors.get("2+") or 0)
+                b1_txt = f"{b1:,} €" if b1 > 0 else (f"suelo {f1:,} €*" if f1 > 0 else "SKIP")
+                b2_txt = f"{b2:,} €" if b2 > 0 else (f"suelo {f2:,} €*" if f2 > 0 else "SKIP")
                 tag = " [reserva]" if sc.get("is_backup") else ""
                 lines.append(
                     f"  - {sc['nombre']} ({sc.get('position', '')}){tag}: "
@@ -465,7 +468,9 @@ class NotificationHub:
                 b0 = int(sc.get("bid_0_rivals") or sc.get("amount") or 0)
                 b1 = int(sc.get("bid_1_rival") or 0)
                 bb = int(sc.get("bid_blind") or sc.get("amount") or 0)
-                b1_txt = f"{b1:,} €" if b1 > 0 else "SKIP"
+                sc_floors = ((sc.get("context") or {}).get("contested_floor_bids") or {}) if isinstance(sc.get("context"), dict) else {}
+                f1 = int(sc.get("floor_bid_1_rival") or sc_floors.get("1") or 0)
+                b1_txt = f"{b1:,} €" if b1 > 0 else (f"suelo {f1:,} €*" if f1 > 0 else "SKIP")
                 tag = " <i>[reserva]</i>" if sc.get("is_backup") else ""
                 out.append(
                     f"  • <b>{esc(str(sc['nombre']))}</b> ({esc(str(sc.get('position', '')))}){tag}: "
@@ -1225,18 +1230,36 @@ class NotificationHub:
         staged_chamber_html = ""
         staged_list = summary.get("staged_pre_close_bids") or []
         if staged_list:
+            has_any_floor_rung = False
+
             def _staged_row(sc: Dict[str, Any]) -> str:
+                nonlocal has_any_floor_rung
                 b0 = int(sc.get("bid_0_rivals") or sc.get("amount") or 0)
                 b1 = int(sc.get("bid_1_rival") or 0)
                 b2 = int(sc.get("bid_2plus_rivals") or 0)
                 bb = int(sc.get("bid_blind") or sc.get("amount") or 0)
+                sc_floors = ((sc.get("context") or {}).get("contested_floor_bids") or {}) if isinstance(sc.get("context"), dict) else {}
+                f1 = int(sc.get("floor_bid_1_rival") or sc_floors.get("1") or 0)
+                f2 = int(sc.get("floor_bid_2plus_rivals") or sc_floors.get("2+") or 0)
                 bkp_pill = (
                     " <span style='background:#fef3c7;color:#92400e;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;'>RESERVA</span>"
                     if sc.get("is_backup")
                     else ""
                 )
-                b1_txt = f"{b1:,} €" if b1 > 0 else "SKIP"
-                b2_txt = f"{b2:,} €" if b2 > 0 else "SKIP"
+                if b1 > 0:
+                    b1_txt = f"{b1:,} €"
+                elif f1 > 0:
+                    has_any_floor_rung = True
+                    b1_txt = f"<span style='color:#0f766e;'>{f1:,} €*</span>"
+                else:
+                    b1_txt = "SKIP"
+                if b2 > 0:
+                    b2_txt = f"{b2:,} €"
+                elif f2 > 0:
+                    has_any_floor_rung = True
+                    b2_txt = f"<span style='color:#0f766e;'>{f2:,} €*</span>"
+                else:
+                    b2_txt = "SKIP"
                 return (
                     f"<tr>"
                     f"<td style='padding:7px 6px;border-bottom:1px solid #f1f5f9;'><b>{esc(str(sc['nombre']))}</b> "
@@ -1248,6 +1271,13 @@ class NotificationHub:
                     f"</tr>"
                 )
             staged_rows_html = "".join(_staged_row(sc) for sc in staged_list)
+            floor_note_html = (
+                "<div style='font-size:11px;color:#0f766e;margin:-8px 0 12px 0;'>"
+                "* Puja suelo prudente en 2.ª pasada si sobra cupo y presupuesto (coste 0 € si nos superan)."
+                "</div>"
+                if has_any_floor_rung
+                else ""
+            )
             staged_chamber_html = f"""
           <div style="font-size:12px;font-weight:800;color:#0f766e;text-transform:uppercase;letter-spacing:0.05em;margin:10px 0 6px 0;">
             🎯 En la Recámara (disparo automático a las 06:57)
@@ -1262,6 +1292,7 @@ class NotificationHub:
             </tr>
             {staged_rows_html}
           </table>
+          {floor_note_html}
             """
 
         pre_close_today_html = ""

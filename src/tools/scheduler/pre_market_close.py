@@ -44,6 +44,7 @@ from src.tools.data_extraction.auth import BiwengerAuth
 from src.tools.data_extraction.daily_market_tracker import get_headers as get_cdn_headers
 from src.tools.data_extraction.fast_delta_refresh import FastDeltaRefresh, API_BASE
 from src.tools.data_extraction.warehouse import WAREHOUSE_DB_PATH
+from src.tools.strategy_engine.auction_model import AuctionBidModel
 from src.tools.strategy_engine.league_rules import LeagueRulesEngine, SETTINGS_CACHE_PATH
 from src.tools.strategy_engine.strategy_memory import (
     StrategyMemoryLedger,
@@ -372,6 +373,38 @@ class PreMarketCloseSniper:
             "elapsed_sec": round(self._clock() - t0, 2),
         }
 
+    @staticmethod
+    def _resolve_contested_floor_bid(cartridge: Dict[str, Any], riv_lbl: str) -> int:
+        """
+        Resolves the prudent Pass-2 'free-option' floor bid for a contested cartridge (`1` or `2+` rivals)
+        whose primary Pass-1 rung was 0 (`SKIP`):
+          1. Uses explicit `context.contested_floor_bids[riv_lbl]` (or top-level `floor_bid_*`) when present.
+          2. Falls back deterministically to `AuctionBidModel._compute_contested_floor_bids(...)` for
+             cartridges already staged in `Pujas_Recamara` before `contested_floor_bids` was persisted.
+        """
+        if riv_lbl not in ("1", "2+"):
+            return 0
+        c_ctx = cartridge.get("context") if isinstance(cartridge.get("context"), dict) else {}
+        floors_map = c_ctx.get("contested_floor_bids")
+        if isinstance(floors_map, dict) and riv_lbl in floors_map:
+            return max(0, int(floors_map.get(riv_lbl) or 0))
+        top_key = "floor_bid_1_rival" if riv_lbl == "1" else "floor_bid_2plus_rivals"
+        if top_key in cartridge and cartridge.get(top_key) is not None:
+            return max(0, int(cartridge.get(top_key) or 0))
+
+        floor_1, floor_2p = AuctionBidModel._compute_contested_floor_bids(
+            player_id=int(cartridge.get("player_id") or 0),
+            market_price=float(cartridge.get("market_price") or 0.0),
+            asking_price=float(cartridge.get("ask_price") or cartridge.get("market_price") or 0.0),
+            efr_72h=float(cartridge.get("efr_72h") or 0.0),
+            intrinsic_value=float(cartridge.get("intrinsic_value") or 0.0),
+            regime_0=str(cartridge.get("regime") or ""),
+            bid_0=int(cartridge.get("bid_0_rivals") or 0),
+            bid_1=int(cartridge.get("bid_1_rival") or 0),
+            bid_2p=int(cartridge.get("bid_2plus_rivals") or 0),
+        )
+        return int(floor_1 if riv_lbl == "1" else floor_2p)
+
     def _build_market_actions(self, league_id: int, user_id: int) -> BiwengerMarketActions:
         if self._injected_actions is not None:
             return self._injected_actions
@@ -670,10 +703,34 @@ class PreMarketCloseSniper:
             user_id=int(snap.get("user_id") or 0),
         )
 
-        outcomes: List[Dict[str, Any]] = []
+        outcomes_by_idx: Dict[int, Dict[str, Any]] = {}
+        deferred_floor_queue: List[Dict[str, Any]] = []
+        contested_floor_enabled = bool(StrategySettings.PRE_CLOSE_CONTESTED_FLOOR_ENABLED)
         bids_placed = 0
+        pass2_bids_placed = 0
 
-        for c in cartridges:
+        def _record_at(
+            idx_k: int,
+            sid_s: str,
+            pid_i: int,
+            nom_s: str,
+            status_s: str,
+            riv_s: str,
+            amt_i: int,
+            detail_s: str,
+        ) -> None:
+            outcomes_by_idx[idx_k] = {
+                "stage_id": sid_s,
+                "player_id": pid_i,
+                "nombre": nom_s,
+                "status": status_s,
+                "live_rivals_seen": riv_s,
+                "executed_amount": int(amt_i),
+                "execution_detail": detail_s,
+            }
+
+        # PASS 1: High-conviction / uncontested / competitive primary & backup rungs (strict priority order)
+        for c_idx, c in enumerate(cartridges):
             sid = str(c.get("stage_id") or "")
             pid = int(c.get("player_id") or 0)
             nombre = str(c.get("nombre") or f"ID {pid}")
@@ -685,15 +742,7 @@ class PreMarketCloseSniper:
             win_probs = c_ctx.get("win_probs") if isinstance(c_ctx.get("win_probs"), dict) else {}
 
             def _record(status_s: str, riv_lbl: str, amt_i: int, detail_s: str) -> None:
-                outcomes.append({
-                    "stage_id": sid,
-                    "player_id": pid,
-                    "nombre": nombre,
-                    "status": status_s,
-                    "live_rivals_seen": riv_lbl,
-                    "executed_amount": int(amt_i),
-                    "execution_detail": detail_s,
-                })
+                _record_at(c_idx, sid, pid, nombre, status_s, riv_lbl, amt_i, detail_s)
 
             if bids_placed >= max_bids_allowed:
                 _record("SKIPPED_MAX_BIDS", "", 0, f"Tope de {max_bids_allowed} pujas alcanzado (reserva no necesaria)")
@@ -757,6 +806,20 @@ class PreMarketCloseSniper:
 
             if target_amt <= 0:
                 if riv_lbl in ("1", "2+"):
+                    floor_amt = self._resolve_contested_floor_bid(c, riv_lbl) if contested_floor_enabled else 0
+                    if floor_amt > 0:
+                        deferred_floor_queue.append({
+                            "c_idx": c_idx,
+                            "stage_id": sid,
+                            "player_id": pid,
+                            "nombre": nombre,
+                            "regime": str(c.get("regime") or ""),
+                            "priority_rank": int(c.get("priority_rank") or (c_idx + 1)),
+                            "riv_lbl": riv_lbl,
+                            "floor_amt": floor_amt,
+                            "sale_info": sale_info,
+                        })
+                        continue
                     _record("SKIPPED_CONTESTED", riv_lbl, 0, f"Descartado al detectar {riv_lbl} rival(es) sin margen")
                 else:
                     _record("SKIPPED_NO_EDGE", riv_lbl, 0, "Importe condicional = 0 €")
@@ -783,7 +846,7 @@ class PreMarketCloseSniper:
                 )
                 continue
 
-            # Execute bid!
+            # Execute Pass-1 bid!
             try:
                 res = market_actions.place_bid(player_id=pid, amount=target_amt, seller_user_id=None)
                 res_st = str((res or {}).get("status") or "OK").strip().upper() if isinstance(res, dict) else "OK"
@@ -804,6 +867,87 @@ class PreMarketCloseSniper:
                 _record(final_st, riv_lbl, target_amt, f"Escalón {riv_lbl} -> {target_amt:,}€{sav_txt}")
             except Exception as e_bid:
                 _record("ERROR", riv_lbl, 0, str(e_bid)[:180])
+
+        # PASS 2: Free-option prudent floor bids on contested targets using ONLY leftover slots & safe budget
+        # Prioritize 1-rival auctions before 2+-rival auctions, then CORE_XI_UPGRADE, then original priority_rank.
+        if deferred_floor_queue:
+            deferred_floor_queue.sort(
+                key=lambda item: (
+                    0 if item["riv_lbl"] == "1" else 1,
+                    0 if str(item["regime"]).upper() == "CORE_XI_UPGRADE" else 1,
+                    int(item["priority_rank"]),
+                    int(item["c_idx"]),
+                )
+            )
+            for item in deferred_floor_queue:
+                c_idx = int(item["c_idx"])
+                sid = str(item["stage_id"])
+                pid = int(item["player_id"])
+                nombre = str(item["nombre"])
+                riv_lbl = str(item["riv_lbl"])
+                target_amt = int(item["floor_amt"])
+                sale_info = item["sale_info"]
+
+                def _record_p2(status_s: str, amt_i: int, detail_s: str) -> None:
+                    _record_at(c_idx, sid, pid, nombre, status_s, riv_lbl, amt_i, detail_s)
+
+                if bids_placed >= max_bids_allowed:
+                    _record_p2(
+                        "SKIPPED_CONTESTED",
+                        0,
+                        f"Descartado al detectar {riv_lbl} rival(es) sin margen (cupo {max_bids_allowed} cubierto en 1.ª pasada)",
+                    )
+                    continue
+                if remaining_slots <= 0:
+                    _record_p2("ABORTED_SQUAD_FULL", 0, f"Plantilla llena ({squad_size}/{team_max_size}) en 2.ª pasada")
+                    continue
+                if pid in own_comp_bid_pids:
+                    _record_p2("SKIPPED_DUPLICATE_BID", 0, "Ya existe una puja saliente activa en Mercado")
+                    continue
+
+                live_ask = int(sale_info.get("ask_price") or 0)
+                if live_ask > 0 and target_amt < live_ask:
+                    if live_ask <= int(target_amt * 1.015):
+                        target_amt = live_ask
+                    else:
+                        _record_p2("ABORTED_PRICE_MOVED", 0, f"Ask vivo ({live_ask:,}€) supera suelo 2.ª pasada ({target_amt:,}€)")
+                        continue
+
+                if is_ko_at_settle and live_balance < 0:
+                    _record_p2("ABORTED_SOLVENCY", 0, f"Día de jornada con saldo negativo ({int(live_balance):,}€)")
+                    continue
+                if target_amt > remaining_api_max_bid or target_amt > remaining_safe_budget:
+                    _record_p2(
+                        "ABORTED_BUDGET",
+                        0,
+                        f"Suelo 2.ª pasada {target_amt:,}€ supera presupuesto vivo (seguro={int(remaining_safe_budget):,}€, maxBid={int(remaining_api_max_bid):,}€)",
+                    )
+                    continue
+
+                try:
+                    res = market_actions.place_bid(player_id=pid, amount=target_amt, seller_user_id=None)
+                    res_st = str((res or {}).get("status") or "OK").strip().upper() if isinstance(res, dict) else "OK"
+                    if res_st not in ("OK", "EXECUTED", "EXECUTED_LIVE", "DRY_RUN", "DRY_RUN_SIMULATED"):
+                        _record_p2("ERROR", 0, f"{res_st}: {str((res or {}).get('detail', ''))[:160]}")
+                        continue
+
+                    bids_placed += 1
+                    pass2_bids_placed += 1
+                    remaining_api_max_bid = max(0.0, remaining_api_max_bid - float(target_amt))
+                    wp_floor = 0.22 if riv_lbl == "1" else 0.08
+                    reserve_w = 1.0 if is_ko_at_settle else max(0.68, wp_floor)
+                    remaining_safe_budget = max(0.0, remaining_safe_budget - float(target_amt) * reserve_w)
+                    remaining_slots = max(0, remaining_slots - 1)
+                    own_comp_bid_pids.add(pid)
+
+                    final_st = "DRY_RUN_SIMULATED" if self.dry_run else "EXECUTED"
+                    _record_p2(final_st, target_amt, f"2.ª pasada suelo ({riv_lbl} riv) -> {target_amt:,}€ [opción gratis]")
+                except Exception as e_bid:
+                    _record_p2("ERROR", 0, str(e_bid)[:180])
+
+        outcomes: List[Dict[str, Any]] = [
+            outcomes_by_idx[i] for i in range(len(cartridges)) if i in outcomes_by_idx
+        ]
 
         # Persist outcomes + audit log + idempotency marker
         if not self.dry_run:
@@ -866,6 +1010,7 @@ class PreMarketCloseSniper:
             "live_bid_count_enabled": live_bid_enabled,
             "market_has_live_bid_signal": bool(snap.get("market_has_live_bid_signal")),
             "bids_placed": bids_placed,
+            "pass2_floor_bids_placed": pass2_bids_placed,
             "cartridges_evaluated": len(cartridges),
             "fetch_elapsed_sec": snap.get("elapsed_sec", 0.0),
             "outcomes": outcomes,
