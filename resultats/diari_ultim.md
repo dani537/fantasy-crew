@@ -1,6 +1,6 @@
 # 📋 Resumen Diario — Dani SR (AZ Finance)
 
-- **Actualizado:** `2026-12-18 09:07:53 CET`
+- **Actualizado:** `2026-12-18 18:26:34 CET`
 - **Jornada / Fase:** `J17` · `CLAUSES_FROZEN_PRE_KICKOFF` · Modo `FULL_AUTO`
 - **Caja inicial:** `329,626 €` → **Caja proyectada:** `329,626 €` (✅ Solvente)
 - **Once Óptimo MILP:** `4-3-3` (**57.9 xP**)
