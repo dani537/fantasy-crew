@@ -1,21 +1,26 @@
 # 💬 Última Consulta — Muse ↔ Fantasy Champion
 
-- **Fecha:** `2026-12-11 14:25:39 CET` · **Canal:** `workflow_dispatch` · **Autor:** `dani537`
-- **Pregunta:** tienes una oferta, mira que haces con ella
+- **Fecha:** `2026-12-18 18:07:49 CET` · **Canal:** `issue_comment` · **Autor:** `dani537`
+- **Pregunta:** /resumen
+
+Petició de Daniel: rànquing de tots els equips de la lliga amb tres columnes — diners en caixa (saldo), valor de l'equip i suma de saldo + valor — ordenat per la suma de més a menys. Només lectura.
 
 ---
 
-Actualmente constan **4 ofertas recibidas esperando respuesta** (con 5/5 jugadores en el escaparate preventivo). El feed en vivo no detalla el jugador ni el importe exacto de cada una, pero el criterio del sistema en modo `FULL_AUTO` a **6.6 h del kickoff** (`21:00`) es el siguiente:
+# 📋 Resumen Diario — Dani SR (AZ Finance)
 
-### 📊 Estado y Criterio Cuantitativo
-* **Caja actual:** `3,451,998 €` (solvente; puja máxima `20,139,498 €`). El plan matinal de las `09:05` contemplaba **0 ventas**.
-* **Candidatos prioritarios de venta (`NPV_SELL > NPV_HOLD`):**
-  * **Rubén García** (`SPECULATIVE_FLIP`, rolls=0) — fuera del XI titular.
-  * **Mandi** (`SPECULATIVE_FLIP`, rolls=7) — fuera del XI titular.
-  * **Mario Soriano** — *matiz importante*: aunque es candidato por NPV, actualmente figura en el **XI óptimo 5-4-1 (53.8 xP)** aportando `2.9 xP`. Si no hay recambio garantizado en plantilla antes de las `21:00`, el optimizador ponderará no dejar cojo el once.
-* **Intocables (`FRANCHISE_CORE`):** Berenguer, Bartra, Arda Güler y Fofana no se venden.
+- **Actualizado:** `2026-12-18 09:07:53 CET`
+- **Jornada / Fase:** `J17` · `CLAUSES_FROZEN_PRE_KICKOFF` · Modo `FULL_AUTO`
+- **Caja inicial:** `329,626 €` → **Caja proyectada:** `329,626 €` (✅ Solvente)
+- **Once Óptimo MILP:** `4-3-3` (**57.9 xP**)
 
-### ⚙️ Cómo proceder
-Este canal es **únicamente de consulta** (no acepta ni rechaza ofertas en Biwenger). 
-* Si quieres que el motor evalúe y ejecute la mejor decisión sobre esas 4 ofertas de inmediato, lanza manualmente **`tactical_pulse.yml`**.
-* Si quieres bloquear o forzar alguna salida antes del pulso, deja una directiva con **`/intocable`**, **`/vetar`** o **`/nota`**.
+## ⚽ Alineación Titular
+- **GK:** Radu (4.4)
+- **DF:** Juan Iglesias (5.7), Suazo (5.1), Bartra (4.9), Castrín (4.3)
+- **MF:** Barrios (4.6), Kochorashvili (4.2), Rubén García (4.0)
+- **FW:** Adeyemi (8.4), Raphinha (8.0), Mariano (4.2)
+
+## 💸 Movimientos del Plan
+- **Pujas de mercado:** 0
+- **Ventas:** 0
+- **Escaparate preventivo:** 2 jugador(es)
