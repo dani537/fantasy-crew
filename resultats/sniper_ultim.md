@@ -1,5 +1,5 @@
 # 🎯 Resultado Sniper Cierre de Mercado (06:57)
 
-*Actualizado:* `2026-12-20 11:15:26 CET`
+*Actualizado:* `2026-12-20 11:56:59 CET`
 
 No hay ningún disparo registrado todavía (`pre_close_latest.json` no disponible).
