@@ -1,8 +1,5 @@
-# 🎯 Resultado Sniper Cierre de Mercado (2026-12-22)
+# 🎯 Resultado Sniper Cierre de Mercado (06:57)
 
-- **Actualizado:** `2026-12-22 06:57:14 CET`
-- **Disparado:** `SÍ` · **Modo:** `LIVE` · **Señal rivales:** `LIVE`
-- **Pujas colocadas:** **1 / 1**
+*Actualizado:* `2026-12-22 12:47:22 CET`
 
-## Detalle por jugador
-- **Álvaro García:** `EXECUTED` · `4,017,424 €` (2+ rivales) — Escalón 2+ -> 4,017,424€
+No hay ningún disparo registrado todavía (`pre_close_latest.json` no disponible).
