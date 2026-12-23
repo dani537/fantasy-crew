@@ -1,8 +1,5 @@
-# 🎯 Resultado Sniper Cierre de Mercado (2026-12-23)
+# 🎯 Resultado Sniper Cierre de Mercado (06:57)
 
-- **Actualizado:** `2026-12-23 06:57:13 CET`
-- **Disparado:** `SÍ` · **Modo:** `LIVE` · **Señal rivales:** `LIVE`
-- **Pujas colocadas:** **1 / 1**
+*Actualizado:* `2026-12-23 12:39:03 CET`
 
-## Detalle por jugador
-- **Brugué:** `EXECUTED` · `3,123,100 €` (0 rivales) — Escalón 0 -> 3,123,100€ (ahorro +6,240€ vs ciegas)
+No hay ningún disparo registrado todavía (`pre_close_latest.json` no disponible).
