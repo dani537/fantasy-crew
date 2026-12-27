@@ -1,8 +1,8 @@
 # 📋 Resumen Diario — Dani SR (AZ Finance)
 
-- **Actualizado:** `2026-12-27 09:08:00 CET`
+- **Actualizado:** `2026-12-27 23:40:17 CET`
 - **Jornada / Fase:** `J18` · `OPEN_TRADING` · Modo `FULL_AUTO`
-- **Caja inicial:** `5,405,858 €` → **Caja proyectada:** `5,405,858 €` (✅ Solvente)
+- **Caja inicial:** `5,405,858 €` → **Caja proyectada:** `8,995,858 €` (✅ Solvente)
 - **Once Óptimo MILP:** `4-3-3` (**59.5 xP**)
 
 ## ⚽ Alineación Titular
@@ -13,5 +13,6 @@
 
 ## 💸 Movimientos del Plan
 - **Pujas de mercado:** 0
-- **Ventas:** 0
-- **Escaparate preventivo:** 2 jugador(es)
+- **Ventas:** 1
+  - Fer Niño: `0 €`
+- **Escaparate preventivo:** 1 jugador(es)
