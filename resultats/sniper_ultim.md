@@ -1,10 +1,5 @@
-# 🎯 Resultado Sniper Cierre de Mercado (2026-12-26)
+# 🎯 Resultado Sniper Cierre de Mercado (06:57)
 
-- **Actualizado:** `2026-12-26 06:57:13 CET`
-- **Disparado:** `SÍ` · **Modo:** `LIVE` · **Señal rivales:** `LIVE`
-- **Pujas colocadas:** **3 / 3**
+*Actualizado:* `2026-12-27 12:16:33 CET`
 
-## Detalle por jugador
-- **Luiz Júnior:** `EXECUTED` · `1,280,900 €` (2+ rivales) — 2.ª pasada suelo (2+ riv) -> 1,280,900€ [opción gratis]
-- **Hugo Burcio:** `EXECUTED` · `510,850 €` (2+ rivales) — 2.ª pasada suelo (2+ riv) -> 510,850€ [opción gratis]
-- **Ángel Arcos:** `EXECUTED` · `1,036,200 €` (1 rival) — 2.ª pasada suelo (1 riv) -> 1,036,200€ [opción gratis]
+No hay ningún disparo registrado todavía (`pre_close_latest.json` no disponible).
