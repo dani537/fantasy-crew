@@ -1,5 +1,8 @@
-# 🎯 Resultado Sniper Cierre de Mercado (06:57)
+# 🎯 Resultado Sniper Cierre de Mercado (2027-01-01)
 
-*Actualizado:* `2026-12-31 14:17:48 CET`
+- **Actualizado:** `2027-01-01 06:57:13 CET`
+- **Disparado:** `SÍ` · **Modo:** `LIVE` · **Señal rivales:** `LIVE`
+- **Pujas colocadas:** **1 / 1**
 
-No hay ningún disparo registrado todavía (`pre_close_latest.json` no disponible).
+## Detalle por jugador
+- **Hamache:** `EXECUTED` · `2,981,900 €` (2+ rivales) — 2.ª pasada suelo (2+ riv) -> 2,981,900€ [opción gratis]
